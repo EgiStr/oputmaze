@@ -34,11 +34,17 @@ Pakai:
 #[cfg(windows)]
 fn attach_console() {
     // exe GUI tidak punya konsol; sambungkan ke konsol induk supaya perintah CLI bisa mencetak
+    // Kalau keluaran sudah diarahkan (pipa/berkas, mis. dari Claude Code atau `| Out-Host`), biarkan.
     unsafe extern "system" {
         fn AttachConsole(pid: u32) -> i32;
+        fn GetStdHandle(n: u32) -> *mut core::ffi::c_void;
     }
+    const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
     unsafe {
-        AttachConsole(0xFFFF_FFFF);
+        let h = GetStdHandle(STD_OUTPUT_HANDLE);
+        if h.is_null() || h as isize == -1 {
+            AttachConsole(0xFFFF_FFFF);
+        }
     }
 }
 #[cfg(not(windows))]
