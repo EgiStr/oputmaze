@@ -1,0 +1,120 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag rilis (mis. v0.1.0)"
+        required: true
+        default: "v0.1.0"
+
+permissions:
+  contents: write
+
+env:
+  BONEDRY_REV: d9e347466d24891163e0ead9c23fe6a5d262b4a3
+  JOLTEON_REV: 211fdc43be42782a6597f5432a77b14f6e5b5b29
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build oputmaze
+        run: cargo build --release --locked
+
+      - name: Smoke test
+        shell: pwsh
+        run: |
+          ./target/release/oputmaze.exe --version
+          ./target/release/oputmaze.exe --help
+
+      - name: Build Jolteon dan BoneDry
+        shell: bash
+        run: |
+          set -e
+          mkdir -p ext && cd ext
+          for r in jolteon bonedry; do
+            git clone --filter=blob:none https://github.com/wrong-nebula/$r.git
+          done
+          git -C jolteon checkout "$JOLTEON_REV"
+          git -C bonedry checkout "$BONEDRY_REV"
+          (cd jolteon && cargo build --release)
+          (cd bonedry && cargo build --release)
+          ls jolteon/target/release/*.exe bonedry/target/release/*.exe
+
+      - name: Unduh Sculta
+        shell: bash
+        run: |
+          set -e
+          mkdir -p ext/sculta
+          curl -fsSL -o ext/sculta.zip https://github.com/wrong-nebula/sculta/releases/latest/download/sculta-windows-x86_64.zip
+          unzip -o ext/sculta.zip -d ext/sculta
+          find ext/sculta -name '*.exe'
+
+      - name: Rakit paket
+        shell: bash
+        run: |
+          set -e
+          D=dist/oputmaze
+          mkdir -p $D/bin
+          cp target/release/oputmaze.exe $D/
+          cp -r worker plugin tools examples scripts $D/
+          cp LICENSE README.md THIRD_PARTY.md $D/
+          find $D -name '__pycache__' -prune -exec rm -rf {} +
+          find $D/examples -name '.oputmaze' -prune -exec rm -rf {} +
+          find $D/examples -name 'export' -prune -exec rm -rf {} +
+          cp ext/jolteon/target/release/jolteon.exe $D/bin/
+          cp ext/bonedry/target/release/bonedry.exe $D/bin/
+          cp "$(find ext/sculta -name 'sculta.exe' | head -1)" $D/bin/
+          ls -R $D | head -80
+
+      - name: Cek paket (doctor jalan, tidak harus hijau)
+        shell: pwsh
+        run: |
+          ./dist/oputmaze/oputmaze.exe doctor; exit 0
+
+      - name: Zip portabel
+        shell: pwsh
+        run: |
+          $tag = "${{ github.event.inputs.tag || github.ref_name }}"
+          Compress-Archive -Path dist/oputmaze -DestinationPath "dist/oputmaze-$tag-windows-x64.zip"
+
+      - name: Installer NSIS
+        shell: pwsh
+        run: |
+          $tag = "${{ github.event.inputs.tag || github.ref_name }}"
+          $ver = $tag.TrimStart('v')
+          & "C:\Program Files (x86)\NSIS\makensis.exe" /DVERSION=$ver /DSRC=..\dist\oputmaze /DOUT=..\dist\oputmaze-$tag-windows-x64-setup.exe installer\oputmaze.nsi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: oputmaze-windows
+          path: dist/*.*
+
+      - name: Unggah ke rilis
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.tag || github.ref_name }}
+          name: oputmaze ${{ github.event.inputs.tag || github.ref_name }}
+          files: |
+            dist/*.zip
+            dist/*-setup.exe
+
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libgtk-3-dev libasound2-dev python3-cairo python3-numpy python3-pil
+      - run: cargo build --release --locked
+      - run: ./target/release/oputmaze --version && ./target/release/oputmaze check examples/demo-episode

@@ -1,0 +1,3 @@
+# Kristal garam: kubus dengan sudut dipotong sedikit (contoh model Sculta)
+kristal = box(1.0, 1.0, 1.0)
+  | mat("salt", color=(0.93, 0.95, 0.98), metallic=0.0, roughness=0.35)

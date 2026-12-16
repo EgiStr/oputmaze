@@ -1,0 +1,7 @@
+{
+  "name": "oputmaze",
+  "version": "0.1.0",
+  "description": "Skill video editing AI-first untuk oputmaze: konteks pilihan layer, edit adegan 2D pycairo, timing dan kamera, layer 3D (Sculta, BoneDry, Jolteon), video referensi, QA frame, render dan ekspor, serta gaya Ngulik Sistem.",
+  "license": "GPL-3.0-or-later",
+  "keywords": ["video", "pycairo", "3d", "editor"]
+}

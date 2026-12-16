@@ -1,0 +1,25 @@
+{
+  "script": "pipeline/demo_2d.py",
+  "words": "audio/words_final.json",
+  "audio": "audio/narasi_final.wav",
+  "paths": [],
+  "still_args": [
+    "--out",
+    "{tmp}",
+    "--words",
+    "{words}",
+    "--still",
+    "{t}"
+  ],
+  "render_args": [
+    "--out",
+    "{out}",
+    "--words",
+    "{words}",
+    "--part",
+    "{k}/{n}"
+  ],
+  "frame_pattern": "f_%04d.png",
+  "title": "demo-episode",
+  "notes": ""
+}

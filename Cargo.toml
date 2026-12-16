@@ -1,0 +1,30 @@
+[package]
+name = "oputmaze"
+version = "0.1.0"
+edition = "2024"
+description = "Editor video AI-first: Claude Code mengedit kode adegan, manusia menonton dan mengarahkan"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/EgiStr/oputmaze"
+
+[dependencies]
+anyhow = "1.0.105"
+directories = "6.0.0"
+eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "wgpu", "glow", "persistence", "x11", "wayland"] }
+egui = { version = "0.38.1", features = ["monochrome_emoji_fonts"] }
+egui_extras = { version = "0.38.1", features = ["image"] }
+glam = "0.30"
+gltf = "1.4.1"
+image = "0.25.10"
+rfd = "0.18.0"
+rodio = "0.23.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha1_smol = "1.0.1"
+similar = "2"
+which = "8.0.7"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true
