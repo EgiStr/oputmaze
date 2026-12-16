@@ -27,6 +27,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
 
       - name: Build oputmaze
         run: cargo build --release --locked
@@ -57,8 +59,8 @@ jobs:
           set -e
           mkdir -p ext/sculta
           curl -fsSL -o ext/sculta.zip https://github.com/wrong-nebula/sculta/releases/latest/download/sculta-windows-x86_64.zip
-          unzip -o ext/sculta.zip -d ext/sculta
-          find ext/sculta -name '*.exe'
+          7z x -y ext/sculta.zip -oext/sculta
+          find ext/sculta -type f | head -50
 
       - name: Rakit paket
         shell: bash
@@ -74,7 +76,8 @@ jobs:
           find $D/examples -name 'export' -prune -exec rm -rf {} +
           cp ext/jolteon/target/release/jolteon.exe $D/bin/
           cp ext/bonedry/target/release/bonedry.exe $D/bin/
-          cp "$(find ext/sculta -name 'sculta.exe' | head -1)" $D/bin/
+          SX="$(find ext/sculta -name 'sculta.exe' | head -1)"; test -n "$SX"
+          cp -r "$(dirname "$SX")"/. $D/bin/
           ls -R $D | head -80
 
       - name: Cek paket (doctor jalan, tidak harus hijau)
