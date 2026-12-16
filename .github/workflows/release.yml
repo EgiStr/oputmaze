@@ -96,7 +96,9 @@ jobs:
         run: |
           $tag = "${{ github.event.inputs.tag || github.ref_name }}"
           $ver = $tag.TrimStart('v')
+          if (-not (Test-Path "C:\Program Files (x86)\NSIS\makensis.exe")) { choco install nsis -y --no-progress }
           & "C:\Program Files (x86)\NSIS\makensis.exe" /DVERSION=$ver /DSRC=..\dist\oputmaze /DOUT=..\dist\oputmaze-$tag-windows-x64-setup.exe installer\oputmaze.nsi
+          if ($LASTEXITCODE -ne 0) { exit 1 }
 
       - uses: actions/upload-artifact@v4
         with:
