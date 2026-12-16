@@ -1,0 +1,78 @@
+name: test-installer
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag rilis yang diuji"
+        required: true
+        default: "v0.1.0"
+
+permissions:
+  contents: read
+
+jobs:
+  install:
+    runs-on: windows-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Unduh installer dari rilis
+        shell: pwsh
+        run: |
+          gh release download "${{ github.event.inputs.tag }}" -R "${{ github.repository }}" -p "*-setup.exe" -D dl
+          Get-ChildItem dl
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Pasang kebutuhan
+        shell: pwsh
+        run: |
+          python -m pip install pycairo pillow numpy
+          choco install ffmpeg -y --no-progress
+      - name: Jalankan installer tanpa tampilan (/S)
+        shell: pwsh
+        run: |
+          $s = Get-ChildItem dl/*-setup.exe | Select-Object -First 1
+          $p = Start-Process $s.FullName -ArgumentList "/S" -Wait -PassThru
+          Write-Host "kode keluar installer: $($p.ExitCode)"
+          if ($p.ExitCode -ne 0) { exit 1 }
+          $d = "$env:LOCALAPPDATA\Programs\oputmaze"
+          Get-ChildItem $d, "$d\bin"
+          foreach ($f in @("oputmaze.exe","uninstall.exe","bin\sculta.exe","bin\bonedry.exe","bin\jolteon.exe","worker\oputmaze_worker.py","plugin\.claude-plugin\plugin.json","scripts\setup-windows.ps1")) {
+            if (-not (Test-Path "$d\$f")) { Write-Host "HILANG: $f"; exit 1 }
+          }
+          Get-ChildItem "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\oputmaze"
+          Get-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\oputmaze" | Select-Object DisplayName, DisplayVersion
+      - name: doctor dari folder terpasang
+        shell: pwsh
+        run: |
+          & "$env:LOCALAPPDATA\Programs\oputmaze\oputmaze.exe" doctor | Out-Host
+          exit 0
+      - name: check episode contoh dari folder terpasang
+        shell: pwsh
+        run: |
+          & "$env:LOCALAPPDATA\Programs\oputmaze\oputmaze.exe" check "$env:LOCALAPPDATA\Programs\oputmaze\examples\demo-episode" | Out-Host
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: GUI terpasang terbuka (15 detik)
+        shell: pwsh
+        run: |
+          $p = Start-Process "$env:LOCALAPPDATA\Programs\oputmaze\oputmaze.exe" -ArgumentList "$env:LOCALAPPDATA\Programs\oputmaze\examples\demo-episode" -PassThru
+          Start-Sleep 15
+          if ($p.HasExited) { Write-Host "keluar dengan kode $($p.ExitCode)"; exit 1 }
+          Stop-Process -Id $p.Id
+          Write-Host "GUI masih berjalan setelah 15 detik"
+      - name: Perangkat suara di mesin uji
+        shell: pwsh
+        run: |
+          Get-CimInstance Win32_SoundDevice | Format-Table Name, Status | Out-Host
+          Get-Service Audiosrv | Format-Table Name, Status | Out-Host
+          exit 0
+      - name: Uninstall tanpa tampilan
+        shell: pwsh
+        run: |
+          $u = "$env:LOCALAPPDATA\Programs\oputmaze\uninstall.exe"
+          Start-Process $u -ArgumentList "/S" -Wait
+          Start-Sleep 5
+          if (Test-Path "$env:LOCALAPPDATA\Programs\oputmaze\oputmaze.exe") { Write-Host "masih ada setelah uninstall"; exit 1 }
+          Write-Host "uninstall bersih"
