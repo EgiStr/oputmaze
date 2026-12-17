@@ -1,7 +1,7 @@
 //! Antarmuka oputmaze (egui): monitor, timeline, lapisan/komponen, panel Claude.
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
 use serde_json::{Value, json};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::Instant;
@@ -116,6 +116,9 @@ pub struct OpmApp {
     layer_sel: Option<String>,
     layer_hover: Option<String>,
     layers_all: bool,
+    sec_overview: bool,
+    sec_layers: bool,
+    grp_collapsed: HashSet<String>,
 
     hover_op: Option<usize>,
     pick_hits: Vec<Hit>,
@@ -276,6 +279,9 @@ impl OpmApp {
             layer_sel: None,
             layer_hover: None,
             layers_all: false,
+            sec_overview: true,
+            sec_layers: true,
+            grp_collapsed: HashSet::from(["Global (outside scenes)".to_string()]),
             hover_op: None,
             pick_hits: vec![],
             pick_at: None,
@@ -1756,7 +1762,9 @@ impl OpmApp {
         });
         let label_w = 150.0;
         let tracks = ["Scenes", "Camera", "Overlays", "Narration", "Audio"];
-        let track_h = 30.0;
+        let track_h = 26.0;
+        let sec_h = 18.0;
+        let n_tracks = if self.sec_overview { tracks.len() } else { 1 };
         let ruler_h = 20.0;
         let cur_scene = info.scene_at(self.t).and_then(|i| info.scenes.get(i)).map(|s| s.func.clone());
         let mut groups: Vec<(String, Vec<usize>)> = vec![];
@@ -1773,8 +1781,11 @@ impl OpmApp {
                 }
             }
         }
-        let layer_h = 24.0 + groups.iter().map(|(_, v)| 18.0 + 22.0 * v.len() as f32).sum::<f32>();
-        let total_h = ruler_h + track_h * tracks.len() as f32 + 6.0 + layer_h;
+        if !self.sec_layers {
+            groups.clear();
+        }
+        let layer_h = 24.0 + groups.iter().map(|(g, v)| 16.0 + if self.grp_collapsed.contains(g) { 0.0 } else { 20.0 * v.len() as f32 }).sum::<f32>();
+        let total_h = ruler_h + sec_h + track_h * n_tracks as f32 + 6.0 + layer_h;
         egui::ScrollArea::both().auto_shrink([false, false]).max_height(ui.available_height()).show(ui, |ui| {
             let view_w = (ui.available_width() - label_w).max(100.0);
             let px_per_s = view_w / end * self.zoom;
@@ -1795,8 +1806,8 @@ impl OpmApp {
                 painter.line_segment([Pos2::new(x, r.top() + ruler_h), Pos2::new(x, r.bottom())], Stroke::new(1.0, Color32::from_gray(32)));
                 s += step;
             }
-            let track_y = |i: usize| r.top() + ruler_h + i as f32 * track_h;
-            for (i, name) in tracks.iter().enumerate() {
+            let track_y = |i: usize| r.top() + ruler_h + sec_h + i as f32 * track_h;
+            for (i, name) in tracks.iter().enumerate().take(n_tracks) {
                 let y = track_y(i);
                 painter.rect_filled(Rect::from_min_size(Pos2::new(r.left(), y), Vec2::new(label_w - 4.0, track_h - 2.0)), 3.0, BG2);
                 painter.text(Pos2::new(r.left() + 6.0, y + track_h / 2.0), Align2::LEFT_CENTER, *name, FontId::proportional(12.0), Color32::from_gray(200));
@@ -1813,6 +1824,16 @@ impl OpmApp {
             let mut layer_tip: Option<String> = None;
             let mut layer_hover_now: Option<String> = None;
             let mut layer_click: Option<(String, Option<f32>)> = None;
+            let mut hdr_click: Option<u8> = None;
+            {
+                let hy = r.top() + ruler_h;
+                let band = Rect::from_min_size(Pos2::new(r.left(), hy), Vec2::new(r.width().max(width), sec_h));
+                painter.rect_filled(band, 0.0, BG1);
+                painter.text(Pos2::new(r.left() + 8.0, hy + sec_h / 2.0), Align2::LEFT_CENTER, format!("{} OVERVIEW", if self.sec_overview { "▾" } else { "▸" }), FontId::proportional(11.0), Color32::from_gray(170));
+                if resp.clicked() && pointer.is_some_and(|p| band.contains(p)) {
+                    hdr_click = Some(0);
+                }
+            }
 
             // adegan
             let y = track_y(0);
@@ -1839,6 +1860,7 @@ impl OpmApp {
                     }
                 }
             }
+            if n_tracks > 1 {
             // kamera
             let y = track_y(1);
             for (ci, cam) in self.probe.cameras.iter().enumerate() {
@@ -1922,20 +1944,54 @@ impl OpmApp {
             } else if !self.ep.as_ref().is_some_and(|e| e.audio().is_some()) {
                 painter.text(Pos2::new(x0 + 6.0, y + track_h / 2.0), Align2::LEFT_CENTER, "no narration audio", FontId::proportional(11.0), MUTED);
             }
+            }
             // layer per komponen
             {
-                let ly = track_y(tracks.len()) + 6.0;
-                painter.rect_filled(Rect::from_min_size(Pos2::new(r.left(), ly), Vec2::new(r.width().max(width), 20.0)), 0.0, BG1);
+                let ly = track_y(n_tracks) + 6.0;
+                let rows_top = ly + 24.0;
+                let full_w = r.width().max(width);
+                // pita adegan sebagai penanda bagian
+                painter.rect_filled(Rect::from_min_size(Pos2::new(r.left(), ly), Vec2::new(full_w, 20.0)), 0.0, BG1);
+                for (si, sc) in info.scenes.iter().enumerate() {
+                    let band = Rect::from_min_max(Pos2::new(tx(sc.start), ly), Pos2::new(tx(sc.end), ly + 20.0));
+                    painter.rect_filled(band, 0.0, if si % 2 == 0 { Color32::from_rgb(40, 34, 30) } else { Color32::from_rgb(30, 31, 38) });
+                    painter.with_clip_rect(band).text(band.left_center() + Vec2::new(6.0, 0.0), Align2::LEFT_CENTER, &sc.func, FontId::proportional(10.5), Color32::from_gray(150));
+                }
                 let head = if self.layer_next < self.layer_times.len() {
-                    format!("LAYERS · analysing {}/{}", self.layer_next, self.layer_times.len())
+                    format!("{} LAYERS · {}/{}", if self.sec_layers { "▾" } else { "▸" }, self.layer_next, self.layer_times.len())
                 } else {
-                    format!("LAYERS · {} found", self.layer_rows.len())
+                    format!("{} LAYERS · {}", if self.sec_layers { "▾" } else { "▸" }, self.layer_rows.len())
                 };
-                painter.text(Pos2::new(r.left() + 8.0, ly + 10.0), Align2::LEFT_CENTER, head, FontId::proportional(11.0), MUTED);
-                let mut y = ly + 24.0;
+                let ghead = Rect::from_min_size(Pos2::new(r.left(), ly), Vec2::new(label_w - 4.0, 20.0));
+                painter.rect_filled(ghead, 0.0, BG1);
+                painter.text(Pos2::new(r.left() + 8.0, ly + 10.0), Align2::LEFT_CENTER, head, FontId::proportional(11.0), Color32::from_gray(170));
+                if resp.clicked() && pointer.is_some_and(|p| ghead.contains(p)) {
+                    hdr_click = Some(1);
+                }
+                // garis putus-putus batas adegan menembus semua layer
+                let guide = Stroke::new(1.0, Color32::from_gray(64));
+                for sc in info.scenes.iter().skip(1) {
+                    let x = tx(sc.start);
+                    painter.add(egui::Shape::dashed_line(&[Pos2::new(x, ly + 20.0), Pos2::new(x, r.bottom())], guide, 4.0, 4.0));
+                }
+                let mut y = rows_top;
+                let mut grp_toggle: Option<String> = None;
                 for (gname, idxs) in &groups {
-                    painter.text(Pos2::new(r.left() + 8.0, y + 9.0), Align2::LEFT_CENTER, format!("▾ {gname} · {}", idxs.len()), FontId::proportional(11.0), Color32::from_gray(170));
-                    y += 18.0;
+                    let collapsed = self.grp_collapsed.contains(gname);
+                    let gh = Rect::from_min_size(Pos2::new(r.left(), y), Vec2::new(full_w, 16.0));
+                    painter.rect_filled(gh, 0.0, Color32::from_rgb(24, 25, 31));
+                    painter.text(Pos2::new(r.left() + 8.0, y + 8.0), Align2::LEFT_CENTER, format!("{} {gname} · {}", if collapsed { "▸" } else { "▾" }, idxs.len()), FontId::proportional(11.0), Color32::from_gray(185));
+                    if resp.clicked() && pointer.is_some_and(|p| gh.contains(p)) {
+                        grp_toggle = Some(gname.clone());
+                    }
+                    y += 16.0;
+                    if collapsed {
+                        continue;
+                    }
+                    if let Some(sc) = info.scenes.iter().find(|s| &s.func == gname) {
+                        let tint = Rect::from_min_max(Pos2::new(tx(sc.start), y), Pos2::new(tx(sc.end), y + 20.0 * idxs.len() as f32));
+                        painter.rect_filled(tint, 0.0, ACCENT.linear_multiply(0.045));
+                    }
                     for &ri in idxs {
                         let row = &self.layer_rows[ri];
                         let dup = self.layer_rows.iter().filter(|o| o.item.scene == row.item.scene && o.item.name == row.item.name).count() > 1;
@@ -1945,23 +2001,32 @@ impl OpmApp {
                         };
                         let segs = row.segments(&self.layer_times, end);
                         let color = layer_color(&row.item.name);
-                        let row_rect = Rect::from_min_size(Pos2::new(r.left(), y), Vec2::new(r.width().max(width), 22.0));
+                        let row_rect = Rect::from_min_size(Pos2::new(r.left(), y), Vec2::new(full_w, 20.0));
                         let selected = self.layer_sel.as_deref() == Some(row.item.key.as_str());
                         let present = segs.iter().any(|s| s.t0 <= self.t && self.t < s.t1);
+                        let mid = y + 10.0;
                         if selected {
                             painter.rect_filled(row_rect, 0.0, ACCENT.linear_multiply(0.12));
                         }
-                        painter.circle_filled(Pos2::new(r.left() + 10.0, y + 11.0), 4.0, color);
-                        let gut = Rect::from_min_size(Pos2::new(r.left() + 18.0, y), Vec2::new(label_w - 40.0, 22.0));
-                        painter.with_clip_rect(gut).text(Pos2::new(gut.left(), y + 11.0), Align2::LEFT_CENTER, &shown_name, FontId::proportional(11.5), if present { Color32::WHITE } else { MUTED });
-                        painter.text(Pos2::new(r.left() + label_w - 14.0, y + 11.0), Align2::CENTER_CENTER, "+", FontId::proportional(15.0), if selected { ACCENT } else { MUTED });
+                        painter.line_segment([Pos2::new(r.left(), y + 19.5), Pos2::new(r.left() + full_w, y + 19.5)], Stroke::new(1.0, Color32::from_gray(26)));
+                        painter.rect_filled(Rect::from_min_size(Pos2::new(r.left(), y), Vec2::new(label_w - 4.0, 20.0)), 0.0, BG2.linear_multiply(0.6));
+                        painter.circle_filled(Pos2::new(r.left() + 10.0, mid), 3.5, color);
+                        let gut = Rect::from_min_size(Pos2::new(r.left() + 18.0, y), Vec2::new(label_w - 40.0, 20.0));
+                        painter.with_clip_rect(gut).text(Pos2::new(gut.left(), mid), Align2::LEFT_CENTER, &shown_name, FontId::proportional(11.0), if present { Color32::WHITE } else { MUTED });
+                        painter.text(Pos2::new(r.left() + label_w - 14.0, mid), Align2::CENTER_CENTER, "+", FontId::proportional(14.0), if selected { ACCENT } else { MUTED });
+                        // garis sambung antar keyframe animasi
+                        let moving: Vec<&LayerSeg> = segs.iter().filter(|s| s.moving).collect();
+                        if let (Some(f), Some(l)) = (moving.first(), moving.last()) {
+                            painter.add(egui::Shape::dashed_line(&[Pos2::new(tx(f.t0), mid), Pos2::new(tx(l.t1), mid)], Stroke::new(1.0, color.linear_multiply(0.7)), 3.0, 3.0));
+                        }
                         for sg in &segs {
                             let a = tx(sg.t0);
-                            let rr = Rect::from_min_max(Pos2::new(a, y + 4.0), Pos2::new(tx(sg.t1).max(a + 3.0), y + 18.0));
-                            painter.rect_filled(rr, 3.0, if sg.moving { color } else { color.linear_multiply(0.4) });
+                            let rr = Rect::from_min_max(Pos2::new(a, y + 4.0), Pos2::new(tx(sg.t1).max(a + 3.0), y + 16.0));
+                            painter.rect_filled(rr, 3.0, if sg.moving { color } else { color.linear_multiply(0.38) });
                             if sg.moving {
+                                painter.line_segment([Pos2::new(rr.left(), mid), Pos2::new(rr.right(), mid)], Stroke::new(1.5, Color32::from_white_alpha(170)));
                                 for x in [rr.left(), rr.right()] {
-                                    let c = Pos2::new(x, y + 11.0);
+                                    let c = Pos2::new(x, mid);
                                     painter.add(egui::Shape::convex_polygon(vec![c + Vec2::new(0.0, -4.0), c + Vec2::new(4.0, 0.0), c + Vec2::new(0.0, 4.0), c + Vec2::new(-4.0, 0.0)], Color32::WHITE, Stroke::NONE));
                                 }
                             }
@@ -1984,9 +2049,20 @@ impl OpmApp {
                                 }
                             }
                         }
-                        y += 22.0;
+                        y += 20.0;
                     }
                 }
+                if let Some(g) = grp_toggle {
+                    hdr_click = Some(2);
+                    if !self.grp_collapsed.remove(&g) {
+                        self.grp_collapsed.insert(g);
+                    }
+                }
+            }
+            match hdr_click {
+                Some(0) => self.sec_overview = !self.sec_overview,
+                Some(1) => self.sec_layers = !self.sec_layers,
+                _ => {}
             }
             self.layer_hover = layer_hover_now;
             if let Some((k, seek)) = layer_click {
@@ -2032,7 +2108,7 @@ impl OpmApp {
                         self.status = "Timing proposal added; send it to Claude to apply in code".into();
                     }
                 }
-            } else if self.drag.is_none() && (resp.clicked() || (resp.dragged() && hovered_item.is_none())) {
+            } else if self.drag.is_none() && hdr_click.is_none() && (resp.clicked() || (resp.dragged() && hovered_item.is_none())) {
                 if let Some(p) = resp.interact_pointer_pos() {
                     if p.x >= x0 {
                         self.seek(xt(p.x));
