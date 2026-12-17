@@ -65,7 +65,7 @@ impl RenderJob {
             }
             cmd.stdout(Stdio::from(log.try_clone()?)).stderr(Stdio::from(log));
             crate::paths::no_window(&mut cmd);
-            parts.push(cmd.spawn().context("gagal menjalankan Python untuk render")?);
+            parts.push(cmd.spawn().context("could not start Python for rendering")?);
         }
         Ok(Self {
             total: (end * fps).floor().max(1.0) as usize,
@@ -101,7 +101,7 @@ impl RenderJob {
                 for p in &mut self.parts {
                     match p.try_wait() {
                         Ok(Some(s)) if !s.success() => {
-                            self.stage = Stage::Failed(format!("skrip gagal ({s}):\n{}", self.log_tail()));
+                            self.stage = Stage::Failed(format!("script failed ({s}):\n{}", self.log_tail()));
                             self.kill();
                             return true;
                         }
@@ -124,7 +124,7 @@ impl RenderJob {
                         self.stage = if s.success() && self.out.is_file() {
                             Stage::Done(self.out.clone())
                         } else {
-                            Stage::Failed(format!("ffmpeg gagal ({s}):\n{}", self.log_tail()))
+                            Stage::Failed(format!("ffmpeg failed ({s}):\n{}", self.log_tail()))
                         };
                         return true;
                     }
@@ -136,9 +136,9 @@ impl RenderJob {
     }
 
     fn start_mux(&mut self) -> Result<()> {
-        let ff = self.ffmpeg.clone().ok_or_else(|| anyhow!("ffmpeg tidak ditemukan; frame ada di {}", self.frames_dir.display()))?;
+        let ff = self.ffmpeg.clone().ok_or_else(|| anyhow!("ffmpeg not found; frames are in {}", self.frames_dir.display()))?;
         if self.frames_done() == 0 {
-            bail!("tidak ada frame yang dihasilkan. Log:\n{}", self.log_tail());
+            bail!("no frames were produced. Log:\n{}", self.log_tail());
         }
         if let Some(d) = self.out.parent() {
             std::fs::create_dir_all(d)?;
@@ -157,7 +157,7 @@ impl RenderJob {
         cmd.arg(&self.out);
         cmd.stdout(Stdio::from(log.try_clone()?)).stderr(Stdio::from(log));
         crate::paths::no_window(&mut cmd);
-        self.mux = Some(cmd.spawn().context("gagal menjalankan ffmpeg")?);
+        self.mux = Some(cmd.spawn().context("could not start ffmpeg")?);
         Ok(())
     }
 

@@ -51,7 +51,7 @@ pub fn plugin_dir() -> PathBuf {
 }
 
 pub fn build_command(st: &Settings, cwd: &Path, resume: Option<&str>, extra_dirs: &[PathBuf]) -> Result<Command> {
-    let exe = st.claude_cmd().ok_or_else(|| anyhow!("Claude Code (perintah `claude`) tidak ditemukan. Pasang Claude Code lalu masuk sekali lewat terminal."))?;
+    let exe = st.claude_cmd().ok_or_else(|| anyhow!("Claude Code (the `claude` command) was not found. Install Claude Code and sign in once from a terminal."))?;
     let mut cmd = Command::new(exe);
     cmd.args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages"]);
     cmd.args(["--permission-mode", if st.permission_mode.is_empty() { "acceptEdits" } else { &st.permission_mode }]);
@@ -94,7 +94,7 @@ impl ClaudeProc {
         let mut cmd = build_command(st, cwd, resume, extra_dirs)?;
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         crate::paths::no_window(&mut cmd);
-        let mut child = cmd.spawn().context("gagal menjalankan claude")?;
+        let mut child = cmd.spawn().context("could not start claude")?;
         let stdin = child.stdin.take().unwrap();
         let stdout = child.stdout.take().unwrap();
         let stderr = child.stderr.take().unwrap();
@@ -220,7 +220,7 @@ pub fn parse_event(v: &Value) -> Vec<CEvent> {
 
 /// `claude --version` untuk cek ketergantungan.
 pub fn version(st: &Settings) -> Result<String> {
-    let exe = st.claude_cmd().ok_or_else(|| anyhow!("tidak ditemukan"))?;
+    let exe = st.claude_cmd().ok_or_else(|| anyhow!("not found"))?;
     let mut c = Command::new(exe);
     c.arg("--version");
     crate::paths::no_window(&mut c);

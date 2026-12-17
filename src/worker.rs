@@ -42,7 +42,7 @@ impl Worker {
     pub fn spawn(ep: &Episode, st: &Settings) -> Result<Self> {
         let script = crate::paths::worker_script();
         if !script.is_file() {
-            return Err(anyhow!("worker tidak ditemukan: {}", script.display()));
+            return Err(anyhow!("worker not found: {}", script.display()));
         }
         let mut cmd = Command::new(st.python_cmd());
         cmd.arg("-u").arg(&script).current_dir(&ep.root).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -50,7 +50,7 @@ impl Worker {
             cmd.env(k, v);
         }
         crate::paths::no_window(&mut cmd);
-        let mut child = cmd.spawn().with_context(|| format!("gagal menjalankan Python ({})", st.python_cmd()))?;
+        let mut child = cmd.spawn().with_context(|| format!("could not start Python ({})", st.python_cmd()))?;
         let stdin = child.stdin.take().unwrap();
         let stdout = child.stdout.take().unwrap();
         let stderr = child.stderr.take().unwrap();
@@ -96,12 +96,12 @@ impl Worker {
                 Ok(WMsg::Reply { id: rid, ok, res, err, ms, img }) if rid == id => {
                     return if ok { Ok((res, ms, img)) } else { Err(anyhow!("{err}")) };
                 }
-                Ok(WMsg::Exited(e)) => return Err(anyhow!("worker berhenti: {e}\n{}", self.stderr_tail(20))),
+                Ok(WMsg::Exited(e)) => return Err(anyhow!("worker stopped: {e}\n{}", self.stderr_tail(20))),
                 Ok(_) => {}
                 Err(_) => {}
             }
             if std::time::Instant::now() > deadline {
-                return Err(anyhow!("worker tidak menjawab dalam {timeout_s} dtk\n{}", self.stderr_tail(20)));
+                return Err(anyhow!("worker did not answer within {timeout_s} s\n{}", self.stderr_tail(20)));
             }
         }
     }
@@ -109,8 +109,8 @@ impl Worker {
     pub fn wait_ready(&self, timeout_s: u64) -> Result<Value> {
         match self.rx.recv_timeout(std::time::Duration::from_secs(timeout_s)) {
             Ok(WMsg::Ready(v)) => Ok(v),
-            Ok(WMsg::Exited(e)) => Err(anyhow!("worker berhenti: {e}\n{}", self.stderr_tail(20))),
-            _ => Err(anyhow!("worker tidak siap\n{}", self.stderr_tail(20))),
+            Ok(WMsg::Exited(e)) => Err(anyhow!("worker stopped: {e}\n{}", self.stderr_tail(20))),
+            _ => Err(anyhow!("worker not ready\n{}", self.stderr_tail(20))),
         }
     }
 

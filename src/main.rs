@@ -2,6 +2,8 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app;
+mod chat_ui;
+mod theme;
 mod audio;
 mod claude;
 mod doctor;

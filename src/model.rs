@@ -148,13 +148,13 @@ impl Ctx {
         match self {
             Ctx::Layer { label, t, .. } => format!("◈ {label} @{t:.2}"),
             Ctx::Scene { name, .. } => format!("▭ {name}"),
-            Ctx::Range { t0, t1 } => format!("⟷ {t0:.2}–{t1:.2} dtk"),
-            Ctx::Camera { scene, .. } => format!("🎥 kamera {scene}"),
+            Ctx::Range { t0, t1 } => format!("⟷ {t0:.2}–{t1:.2} s"),
+            Ctx::Camera { scene, .. } => format!("🎥 camera {scene}"),
             Ctx::Overlay { kind, text, .. } => format!("🏷 {kind}: {}", text.chars().take(18).collect::<String>()),
             Ctx::Word { w, s, .. } => format!("“{w}” {s:.2}"),
             Ctx::Component { name, .. } => format!("🔧 {name}()"),
             Ctx::Model3d { path, .. } => format!("📦 {path}"),
-            Ctx::Reference { dir } => format!("🎞 referensi {dir}"),
+            Ctx::Reference { dir } => format!("🎞 reference {dir}"),
         }
     }
 
