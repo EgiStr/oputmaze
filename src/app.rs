@@ -1,7 +1,7 @@
 //! Antarmuka oputmaze (egui): monitor, timeline, lapisan/komponen, panel Claude.
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
 use serde_json::{Value, json};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::Instant;
@@ -14,12 +14,32 @@ use crate::render::{RenderJob, Stage};
 use crate::settings::Settings;
 use crate::worker::{WMsg, Worker};
 
-const ACCENT: Color32 = Color32::from_rgb(255, 122, 69);
-const ACCENT2: Color32 = Color32::from_rgb(92, 182, 255);
-const BG0: Color32 = Color32::from_rgb(17, 18, 22);
-const BG1: Color32 = Color32::from_rgb(24, 26, 32);
-const BG2: Color32 = Color32::from_rgb(34, 37, 45);
-const MUTED: Color32 = Color32::from_rgb(140, 146, 160);
+use crate::chat_ui::{self, Chat, Suggestion};
+use crate::theme::{self, ACCENT, ACCENT2, BG0, BG1, BG2, ERR, MUTED, OK};
+
+const QUICK_ACTIONS: [(&str, &str); 6] = [
+    ("Swap illustration", "Replace the illustration in the selection with: "),
+    ("Shift timing", "Shift the timing of the selection so it lines up with the narration words: "),
+    ("Camera move", "Change the camera movement in this scene: "),
+    ("Rethink scene", "Change the concept of this scene to: "),
+    ("Make it 3D", "Build a 3D version of the selection (Sculta model in 3d/, layer opm.model3d): "),
+    ("Check frame", "Check the frame around the playhead (render a still and look at it): is any text clipped, any object outside the frame, or anything colliding with the captions? Fix what is wrong."),
+];
+
+const SUGGESTIONS: [Suggestion; 4] = [
+    Suggestion { title: "Check this frame", desc: "Look for clipped text, off-frame objects and caption collisions.", prompt: "Check the frame around the playhead (render a still and look at it): is any text clipped, any object outside the frame, or anything colliding with the captions? Fix what is wrong." },
+    Suggestion { title: "Tighten the timing", desc: "Line scene changes up with the narration words.", prompt: "Review the scene timing against the narration words and shift any scene that starts too early or too late. Explain what you changed." },
+    Suggestion { title: "Improve the camera", desc: "Smoother moves and better framing for the current scene.", prompt: "Improve the camera movement in the scene at the playhead: smoother easing, better framing, subtle push-in. Keep it consistent with the other scenes." },
+    Suggestion { title: "Explain this scene", desc: "A plain-language walkthrough of how it is built.", prompt: "Explain in plain language how the scene at the playhead is built, and which file and lines control what I see." },
+];
+
+fn layer_color(name: &str) -> Color32 {
+    let mut h: u32 = 2166136261;
+    for b in name.bytes() {
+        h = (h ^ b as u32).wrapping_mul(16777619);
+    }
+    egui::ecolor::Hsva::new((h % 360) as f32 / 360.0, 0.5, 0.78, 1.0).into()
+}
 
 #[derive(Clone, Debug)]
 enum Req {
@@ -29,18 +49,9 @@ enum Req {
     Probe,
     Comps,
     Solo(String),
+    Layers { i: usize, epoch: u32 },
 }
 
-enum Chat {
-    User { text: String, chips: Vec<String> },
-    Assistant(String),
-    Tool { name: String, summary: String },
-    ToolErr(String),
-    Result { ok: bool, cost: f64, secs: f32 },
-    Changes { files: Vec<(String, usize, usize)> },
-    System(String),
-    Error(String),
-}
 
 struct Checkpoint {
     dir: PathBuf,
@@ -96,6 +107,18 @@ pub struct OpmApp {
     frame_stacks: HashMap<String, Value>,
     last_still_ms: u64,
     dirty_still: bool,
+    layer_rows: Vec<LayerRow>,
+    layer_idx: HashMap<String, usize>,
+    layer_times: Vec<f32>,
+    layer_next: usize,
+    layer_gen: u32,
+    layers_inflight: bool,
+    layer_sel: Option<String>,
+    layer_hover: Option<String>,
+    layers_all: bool,
+    sec_overview: bool,
+    sec_layers: bool,
+    grp_collapsed: HashSet<String>,
 
     hover_op: Option<usize>,
     pick_hits: Vec<Hit>,
@@ -214,31 +237,7 @@ pub fn open_path(p: &Path) {
 }
 
 fn setup_style(ctx: &egui::Context) {
-    // Hack punya panah dan simbol yang tidak ada di Ubuntu-Light; jadikan cadangan teks biasa
-    let mut fonts = egui::FontDefinitions::default();
-    if let Some(f) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
-        f.push("Hack".to_owned());
-    }
-    ctx.set_fonts(fonts);
-    let mut v = egui::Visuals::dark();
-    v.panel_fill = BG1;
-    v.window_fill = BG1;
-    v.extreme_bg_color = BG0;
-    v.faint_bg_color = BG2;
-    v.selection.bg_fill = ACCENT.linear_multiply(0.55);
-    v.selection.stroke = Stroke::new(1.0, ACCENT);
-    v.hyperlink_color = ACCENT2;
-    v.widgets.noninteractive.bg_fill = BG1;
-    v.widgets.inactive.bg_fill = BG2;
-    v.widgets.inactive.weak_bg_fill = BG2;
-    v.widgets.hovered.weak_bg_fill = Color32::from_rgb(48, 52, 62);
-    v.widgets.active.weak_bg_fill = ACCENT.linear_multiply(0.6);
-    v.window_corner_radius = CornerRadius::same(10);
-    ctx.set_visuals(v);
-    ctx.global_style_mut(|s| {
-        s.spacing.item_spacing = Vec2::new(6.0, 5.0);
-        s.spacing.button_padding = Vec2::new(8.0, 4.0);
-    });
+    theme::install(ctx);
 }
 
 impl OpmApp {
@@ -271,6 +270,18 @@ impl OpmApp {
             frame_stacks: HashMap::new(),
             last_still_ms: 0,
             dirty_still: true,
+            layer_rows: vec![],
+            layer_idx: HashMap::new(),
+            layer_times: vec![],
+            layer_next: 0,
+            layer_gen: 0,
+            layers_inflight: false,
+            layer_sel: None,
+            layer_hover: None,
+            layers_all: false,
+            sec_overview: true,
+            sec_layers: true,
+            grp_collapsed: HashSet::from(["Global (outside scenes)".to_string()]),
             hover_op: None,
             pick_hits: vec![],
             pick_at: None,
@@ -407,8 +418,12 @@ impl OpmApp {
             "args": ep.cfg.still_args,
             "paths": ep.python_paths(),
         });
+        self.layer_gen += 1;
+        self.layer_times.clear();
+        self.layer_next = 0;
+        self.layers_inflight = false;
         self.send(msg, Req::Load);
-        self.status = "memuat episode…".into();
+        self.status = "Loading episode…".into();
     }
 
     fn send(&mut self, v: Value, r: Req) {
@@ -451,7 +466,7 @@ impl OpmApp {
             match m {
                 WMsg::Ready(_) => {}
                 WMsg::Exited(e) => {
-                    self.worker_error = Some(format!("Worker Python berhenti.\n{e}"));
+                    self.worker_error = Some(format!("The Python worker stopped.\n{e}"));
                     self.worker = None;
                     self.pending.clear();
                     self.still_inflight = false;
@@ -459,6 +474,12 @@ impl OpmApp {
                 WMsg::Reply { id, ok, res, err, ms, img } => {
                     let Some(req) = self.pending.remove(&id) else { continue };
                     if !ok {
+                        if matches!(req, Req::Layers { .. }) {
+                            self.layers_inflight = false;
+                            self.layer_times.clear();
+                            self.layer_next = 0;
+                            continue;
+                        }
                         match req {
                             Req::Still { .. } => self.still_inflight = false,
                             Req::Solo(n) => {
@@ -481,14 +502,20 @@ impl OpmApp {
             Req::Load => {
                 match serde_json::from_value::<Info>(res) {
                     Ok(info) => {
-                        self.status = format!("episode dimuat ({ms} ms): {} adegan, {:.1} dtk", info.scenes.len(), info.end);
+                        self.status = format!("Episode loaded ({ms} ms): {} scenes, {:.1} s", info.scenes.len(), info.end);
                         if self.t > info.end {
                             self.t = 0.0;
                         }
+                        let step = (info.end / 80.0).max(0.2);
+                        self.layer_times = (0..).map(|k| k as f32 * step).take_while(|t| *t < info.end).collect();
+                        self.layer_rows.clear();
+                        self.layer_idx.clear();
+                        self.layer_sel = None;
+                        self.layer_next = 0;
                         self.info = Some(info);
                         self.worker_error = None;
                     }
-                    Err(e) => self.worker_error = Some(format!("info episode tidak terbaca: {e}")),
+                    Err(e) => self.worker_error = Some(format!("Could not read episode info: {e}")),
                 }
                 self.dirty_still = true;
                 self.send(json!({"cmd": "probe"}), Req::Probe);
@@ -523,11 +550,30 @@ impl OpmApp {
                 self.pick_at = Some((t, x, y));
                 if let Some(h) = hits.first().cloned() {
                     self.add_hit(&h, t);
-                    self.status = format!("dipilih: {} — {} kandidat lapisan di titik ini", h.label, hits.len());
+                    self.status = format!("Selected: {} — {} candidate layers at this point", h.label, hits.len());
                 } else {
-                    self.status = "tidak ada layer di titik itu".into();
+                    self.status = "No layer at that point".into();
                 }
                 self.pick_hits = hits;
+            }
+            Req::Layers { i, epoch } => {
+                if epoch != self.layer_gen {
+                    return;
+                }
+                self.layers_inflight = false;
+                self.layer_next = i + 1;
+                let items: Vec<LayerItem> = serde_json::from_value(res["items"].clone()).unwrap_or_default();
+                for it in items {
+                    let ix = match self.layer_idx.get(&it.key) {
+                        Some(ix) => *ix,
+                        None => {
+                            self.layer_rows.push(LayerRow { item: it.clone(), samples: vec![] });
+                            self.layer_idx.insert(it.key.clone(), self.layer_rows.len() - 1);
+                            self.layer_rows.len() - 1
+                        }
+                    };
+                    self.layer_rows[ix].samples.push((i, it.bbox));
+                }
             }
             Req::Probe => {
                 self.probe = serde_json::from_value(res).unwrap_or_default();
@@ -680,7 +726,7 @@ impl OpmApp {
             }
         }
         let label = cp.label.clone();
-        self.chat.push(Chat::System(format!("Dikembalikan ke checkpoint {label} ({n} berkas).")));
+        self.chat.push(Chat::System(format!("Restored checkpoint {label} ({n} files).")));
         self.reload();
     }
 
@@ -779,7 +825,7 @@ impl OpmApp {
         let chips: Vec<String> = self.basket.iter().map(|c| c.title()).chain(self.proposals.iter().map(|p| format!("⇄ {}", p.text))).collect();
         if let Some(p) = &mut self.claude {
             if let Err(e) = p.send_user(&full) {
-                self.chat.push(Chat::Error(format!("gagal mengirim ke Claude: {e}")));
+                self.chat.push(Chat::Error(format!("Could not send to Claude: {e}")));
                 self.claude = None;
                 return;
             }
@@ -799,7 +845,7 @@ impl OpmApp {
         }
         if self.busy {
             self.busy = false;
-            self.chat.push(Chat::System("Dihentikan. Perubahan yang sudah terjadi tetap ada; pakai checkpoint untuk mengembalikan.".into()));
+            self.chat.push(Chat::System("Stopped. Changes already made are kept; use a checkpoint to roll back.".into()));
             self.after_turn();
         }
     }
@@ -870,8 +916,8 @@ impl OpmApp {
                         self.busy = false;
                         let tail: Vec<String> = self.claude_stderr.iter().rev().take(8).rev().cloned().collect();
                         self.chat.push(Chat::Error(format!(
-                            "Claude Code berhenti sebelum selesai.{}",
-                            if tail.is_empty() { " Coba jalankan `claude` sekali di terminal untuk masuk.".to_string() } else { format!("\n{}", tail.join("\n")) }
+                            "Claude Code stopped before finishing.{}",
+                            if tail.is_empty() { " Run `claude` once in a terminal to sign in.".to_string() } else { format!("\n{}", tail.join("\n")) }
                         )));
                         self.after_turn();
                     }
@@ -946,13 +992,13 @@ impl OpmApp {
         let Some(ep) = self.ep.clone() else { return };
         let video = PathBuf::from(self.ref_path.trim().trim_matches('"'));
         if !video.is_file() {
-            self.ref_log = "berkas video tidak ditemukan".into();
+            self.ref_log = "video file not found".into();
             return;
         }
         let stem: String = video.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or("ref".into()).chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).take(40).collect();
         let out = ep.root.join("referensi").join(&stem);
         self.ref_busy = true;
-        self.ref_log = "menganalisis… (potongan adegan, kamera, warna, ritme)".into();
+        self.ref_log = "Analyzing… (cuts, camera, colors, rhythm)".into();
         let tx = self.bg_tx.clone();
         let py = self.st.python_cmd();
         let ff = self.st.ffmpeg_cmd();
@@ -977,7 +1023,7 @@ impl OpmApp {
     fn run_doctor(&mut self) {
         let tx = self.bg_tx.clone();
         let st = self.st.clone();
-        self.doctor = vec![("memeriksa…".into(), true, String::new())];
+        self.doctor = vec![(crate::doctor::PENDING.into(), true, String::new())];
         std::thread::spawn(move || {
             let _ = tx.send(BgMsg::Doctor(crate::doctor::check(&st)));
         });
@@ -1029,8 +1075,8 @@ impl eframe::App for OpmApp {
         if let Some(job) = &mut self.render {
             if job.poll() {
                 match &job.stage {
-                    Stage::Done(p) => self.render_msg = format!("Selesai: {} ({:.0} dtk)", p.display(), job.started.elapsed().as_secs_f32()),
-                    Stage::Failed(e) => self.render_msg = format!("Gagal: {e}"),
+                    Stage::Done(p) => self.render_msg = format!("Done: {} ({:.0} s)", p.display(), job.started.elapsed().as_secs_f32()),
+                    Stage::Failed(e) => self.render_msg = format!("Failed: {e}"),
                     _ => {}
                 }
             }
@@ -1049,8 +1095,13 @@ impl eframe::App for OpmApp {
         if self.dirty_still {
             self.request_still();
         }
+        if !self.dirty_still && !self.still_inflight && !self.layers_inflight && !self.playing && self.worker.is_some() && self.layer_next < self.layer_times.len() {
+            let (i, t, epoch) = (self.layer_next, self.layer_times[self.layer_next], self.layer_gen);
+            self.send(json!({"cmd": "layers", "t": t}), Req::Layers { i, epoch });
+            self.layers_inflight = true;
+        }
         self.pump_solo();
-        if self.playing || self.busy || !self.pending.is_empty() || self.render.is_some() || self.m3d_busy || self.ref_busy || self.doctor.first().is_some_and(|d| d.0 == "memeriksa…") {
+        if self.playing || self.busy || !self.pending.is_empty() || self.render.is_some() || self.m3d_busy || self.ref_busy || self.layers_inflight || self.doctor.first().is_some_and(|d| d.0 == crate::doctor::PENDING) {
             ctx.request_repaint_after(std::time::Duration::from_millis(30));
         } else {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
@@ -1091,7 +1142,7 @@ impl eframe::App for OpmApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.top_bar(ui);
-        egui::Panel::bottom("timeline").resizable(true).default_size(250.0).min_size(150.0).show(ui, |ui| self.timeline(ui));
+        egui::Panel::bottom("timeline").resizable(true).default_size(300.0).min_size(150.0).max_size(520.0).show(ui, |ui| self.timeline(ui));
         egui::Panel::left("left").resizable(true).default_size(270.0).min_size(200.0).show(ui, |ui| self.left_panel(ui));
         egui::Panel::right("right").resizable(true).default_size(400.0).min_size(300.0).show(ui, |ui| self.right_panel(ui));
         egui::CentralPanel::default().frame(egui::Frame::NONE.fill(BG0)).show(ui, |ui| self.monitor(ui));
@@ -1104,20 +1155,31 @@ impl eframe::App for OpmApp {
 }
 
 impl OpmApp {
+    fn open_folder_dialog(&mut self) {
+        if let Some(p) = rfd::FileDialog::new().set_title("Choose episode folder").pick_folder() {
+            self.open_episode(&p);
+        }
+    }
+
+    fn open_demo(&mut self) {
+        let p = crate::paths::home().join("examples").join("demo-episode");
+        self.open_episode(&p);
+    }
+
     fn top_bar(&mut self, ui: &mut egui::Ui) {
-        egui::Panel::top("top").exact_size(36.0).show(ui, |ui| {
-            ui.horizontal_centered(|ui| {
-                ui.label(egui::RichText::new("oputmaze").strong().size(17.0).color(ACCENT));
-                ui.separator();
-                if ui.button("📂 Buka episode").clicked() {
-                    if let Some(p) = rfd::FileDialog::new().set_title("Pilih folder episode").pick_folder() {
-                        self.open_episode(&p);
-                    }
+        let frame = egui::Frame::new().fill(BG1).inner_margin(egui::Margin::symmetric(12, 6)).stroke(Stroke::new(1.0, theme::STROKE));
+        egui::Panel::top("top").frame(frame).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(theme::semi("oputmaze", 16.0).color(ACCENT));
+                ui.add_space(10.0);
+                let has = self.ep.is_some();
+                if theme::outline_button(ui, true, "Open episode").clicked() {
+                    self.open_folder_dialog();
                 }
                 let recent = self.st.recent.clone();
-                ui.menu_button("Terakhir", |ui| {
+                ui.menu_button("Recent", |ui| {
                     if recent.is_empty() {
-                        ui.label("belum ada");
+                        ui.label(theme::muted("No recent episodes"));
                     }
                     for r in recent {
                         if ui.button(&r).clicked() {
@@ -1126,20 +1188,16 @@ impl OpmApp {
                         }
                     }
                     ui.separator();
-                    if ui.button("Contoh: demo-episode").clicked() {
-                        let p = crate::paths::home().join("examples").join("demo-episode");
-                        self.open_episode(&p);
+                    if ui.button("Example: demo-episode").clicked() {
+                        self.open_demo();
                         ui.close();
                     }
                 });
-                if ui.add_enabled(self.ep.is_some(), egui::Button::new("⟳ Muat ulang")).on_hover_text("Jalankan ulang skrip adegan").clicked() {
+                ui.add_space(6.0);
+                if theme::ghost_button_enabled(ui, has, "Reload").on_hover_text("Re-run the scene script").clicked() {
                     self.reload();
                 }
-                ui.separator();
-                if ui.add_enabled(self.ep.is_some(), egui::Button::new("🎬 Render video")).clicked() {
-                    self.show_render = true;
-                }
-                if ui.add_enabled(self.ep.is_some(), egui::Button::new("📦 3D")).clicked() {
+                if theme::ghost_button_enabled(ui, has, "3D").on_hover_text("3D layers").clicked() {
                     self.show_3d = true;
                     self.scan_3d();
                     if self.m3d_sel.is_none() {
@@ -1149,20 +1207,23 @@ impl OpmApp {
                         }
                     }
                 }
-                if ui.add_enabled(self.ep.is_some(), egui::Button::new("🎞 Video referensi")).clicked() {
+                if theme::ghost_button_enabled(ui, has, "Reference").on_hover_text("Learn the style of a reference video").clicked() {
                     self.show_ref = true;
                     self.scan_refs();
                 }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("⚙ Pengaturan").clicked() {
+                theme::right_aligned(ui, |ui| {
+                    if theme::primary_button(ui, has, "Render video").clicked() {
+                        self.show_render = true;
+                    }
+                    if theme::ghost_button(ui, "Settings").clicked() {
                         self.show_settings = true;
                     }
-                    if ui.button("🔧 Cek alat").clicked() {
+                    if theme::ghost_button(ui, "Health check").on_hover_text("Check that Python, ffmpeg and Claude Code are installed").clicked() {
                         self.show_doctor = true;
                         self.run_doctor();
                     }
                     if let Some(ep) = &self.ep {
-                        ui.label(egui::RichText::new(&ep.cfg.title).color(MUTED));
+                        ui.add(egui::Label::new(egui::RichText::new(&ep.cfg.title).color(MUTED)).truncate());
                     }
                 });
             });
@@ -1176,24 +1237,53 @@ impl OpmApp {
         let rect = resp.rect;
         painter.rect_filled(rect, 0.0, BG0);
         if self.ep.is_none() {
-            let msg = match &self.load_error {
-                Some(e) => format!("Gagal membuka episode:\n{e}"),
-                None => "Buka folder episode (berisi skrip adegan pycairo, kata narasi JSON, dan audio).\nAtau coba Terakhir → Contoh: demo-episode.".into(),
-            };
-            painter.text(rect.center(), Align2::CENTER_CENTER, msg, FontId::proportional(16.0), MUTED);
+            let boxr = Rect::from_center_size(rect.center(), Vec2::new(420.0_f32.min(rect.width() - 24.0), 230.0));
+            let err = self.load_error.clone();
+            let mut open = false;
+            let mut demo = false;
+            ui.put(boxr, |ui: &mut egui::Ui| {
+                ui.vertical_centered(|ui| {
+                    ui.label(theme::semi("Welcome to oputmaze", 22.0));
+                    ui.add_space(4.0);
+                    ui.label(theme::muted("Videos here are code. Open an episode, watch it on the monitor,\nthen ask Claude to change it."));
+                    if let Some(e) = &err {
+                        ui.add_space(8.0);
+                        ui.label(egui::RichText::new(format!("Could not open the episode:\n{e}")).small().color(ERR));
+                    }
+                    ui.add_space(14.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space((ui.available_width() - 290.0).max(0.0) / 2.0);
+                        if theme::primary_button(ui, true, "Open episode…").clicked() {
+                            open = true;
+                        }
+                        if theme::outline_button(ui, true, "Try the demo").clicked() {
+                            demo = true;
+                        }
+                    });
+                })
+                .response
+            });
+            if open {
+                self.open_folder_dialog();
+            }
+            if demo {
+                self.open_demo();
+            }
             return;
         }
         let (iw, ih) = self.info.as_ref().map(|i| (i.w as f32, i.h as f32)).unwrap_or((1080.0, 1920.0));
-        let scale = ((rect.width() - 24.0) / iw).min((rect.height() - 24.0) / ih).max(0.01);
+        // reserve a strip above (time / frame info) and below (status) so text never sits on the frame
+        let view = Rect::from_min_max(rect.min + Vec2::new(0.0, 30.0), rect.max - Vec2::new(0.0, 30.0));
+        let scale = ((view.width() - 24.0) / iw).min((view.height() - 12.0) / ih).max(0.01);
         let size = Vec2::new(iw * scale, ih * scale);
-        let img_rect = Rect::from_center_size(rect.center(), size);
+        let img_rect = Rect::from_center_size(view.center(), size);
         if let Some(tex) = &self.frame_tex {
             painter.image(tex.id(), img_rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
         } else {
             painter.rect_filled(img_rect, 4.0, BG2);
-            painter.text(img_rect.center(), Align2::CENTER_CENTER, "menyiapkan frame…", FontId::proportional(14.0), MUTED);
+            painter.text(img_rect.center(), Align2::CENTER_CENTER, "Preparing frame…", FontId::proportional(14.0), MUTED);
         }
-        painter.rect_stroke(img_rect, 2.0, Stroke::new(1.0, Color32::from_gray(60)), StrokeKind::Outside);
+        painter.rect_stroke(img_rect, 3.0, Stroke::new(1.0, theme::STROKE), StrokeKind::Outside);
         let to_screen = |bb: [f32; 4]| Rect::from_min_max(img_rect.min + Vec2::new(bb[0], bb[1]) * scale, img_rect.min + Vec2::new(bb[2], bb[3]) * scale);
 
         // layer terpilih di keranjang (pada waktu yang sama)
@@ -1203,6 +1293,20 @@ impl OpmApp {
                     let r = to_screen(*bbox);
                     painter.rect_stroke(r, 3.0, Stroke::new(2.0, ACCENT), StrokeKind::Outside);
                     painter.text(r.left_top() + Vec2::new(0.0, -2.0), Align2::LEFT_BOTTOM, label, FontId::proportional(12.0), ACCENT);
+                }
+            }
+        }
+
+        // layer yang dipilih / disorot di timeline
+        {
+            let step = self.layer_times.get(1).copied().unwrap_or(0.2);
+            for (key, col) in [(self.layer_sel.as_ref(), ACCENT2), (self.layer_hover.as_ref(), ACCENT)] {
+                let Some(row) = key.and_then(|k| self.layer_idx.get(k)).and_then(|i| self.layer_rows.get(*i)) else { continue };
+                let hit = row.samples.iter().find(|(i, _)| self.layer_times.get(*i).is_some_and(|t| *t <= self.shown_t + 1e-3 && self.shown_t < *t + step));
+                if let Some((_, bb)) = hit {
+                    let r = to_screen(*bb);
+                    painter.rect_stroke(r, 3.0, Stroke::new(2.0, col), StrokeKind::Outside);
+                    painter.text(r.left_top() + Vec2::new(0.0, -2.0), Align2::LEFT_BOTTOM, &row.item.name, FontId::proportional(12.0), col);
                 }
             }
         }
@@ -1251,7 +1355,7 @@ impl OpmApp {
                 }
                 let t = self.shown_t.max(0.0);
                 self.send(json!({"cmd": "pick", "t": t, "x": x, "y": y}), Req::Pick { t, x, y });
-                self.status = "mencari layer…".into();
+                self.status = "Finding layers…".into();
             }
         }
         // info pojok
@@ -1260,17 +1364,17 @@ impl OpmApp {
             fmt_t(self.shown_t.max(0.0)),
             (self.shown_t.max(0.0) * self.info.as_ref().map(|i| i.fps).unwrap_or(30.0)).round() as i64,
             self.last_still_ms,
-            if self.playing { "  ·  ▶ pratinjau cepat" } else { "" }
+            if self.playing { "  ·  ▶ fast preview" } else { "" }
         );
-        painter.text(rect.left_top() + Vec2::new(10.0, 8.0), Align2::LEFT_TOP, info_txt, FontId::monospace(12.0), MUTED);
+        painter.text(rect.left_top() + Vec2::new(14.0, 15.0), Align2::LEFT_CENTER, info_txt, FontId::monospace(11.5), MUTED);
         if !self.status.is_empty() {
-            painter.text(rect.left_bottom() + Vec2::new(10.0, -8.0), Align2::LEFT_BOTTOM, &self.status, FontId::proportional(12.0), MUTED);
+            painter.text(rect.left_bottom() + Vec2::new(14.0, -15.0), Align2::LEFT_CENTER, &self.status, FontId::proportional(12.0), MUTED);
         }
         if let Some(e) = &self.worker_error {
             let box_r = Rect::from_min_size(rect.left_top() + Vec2::new(10.0, 28.0), Vec2::new(rect.width() - 20.0, 150.0_f32.min(rect.height() * 0.4)));
             painter.rect_filled(box_r, 6.0, Color32::from_rgba_unmultiplied(120, 20, 20, 225));
             let short: String = e.lines().rev().take(9).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
-            painter.text(box_r.left_top() + Vec2::new(8.0, 6.0), Align2::LEFT_TOP, format!("Skrip error:\n{short}"), FontId::monospace(11.0), Color32::WHITE);
+            painter.text(box_r.left_top() + Vec2::new(8.0, 6.0), Align2::LEFT_TOP, format!("Script error:\n{short}"), FontId::monospace(11.0), Color32::WHITE);
         }
     }
 
@@ -1278,26 +1382,26 @@ impl OpmApp {
     fn left_panel(&mut self, ui: &mut egui::Ui) {
         let Some(ep) = self.ep.clone() else {
             ui.add_space(8.0);
-            ui.label("Belum ada episode.");
+            ui.label("No episode open.");
             return;
         };
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.add_space(4.0);
             ui.label(egui::RichText::new(&ep.cfg.title).strong().size(15.0));
-            ui.label(egui::RichText::new(format!("skrip: {}", ep.cfg.script)).small().color(MUTED));
-            ui.label(egui::RichText::new(format!("kata: {}", if ep.cfg.words.is_empty() { "-" } else { &ep.cfg.words })).small().color(MUTED));
+            ui.label(egui::RichText::new(format!("script: {}", ep.cfg.script)).small().color(MUTED));
+            ui.label(egui::RichText::new(format!("words: {}", if ep.cfg.words.is_empty() { "-" } else { &ep.cfg.words })).small().color(MUTED));
             ui.label(egui::RichText::new(format!("audio: {}", if ep.cfg.audio.is_empty() { "-" } else { &ep.cfg.audio })).small().color(MUTED));
             ui.horizontal(|ui| {
-                if ui.small_button("Buka folder").clicked() {
+                if ui.small_button("Open folder").clicked() {
                     open_path(&ep.root);
                 }
-                if ui.small_button("Buka skrip").clicked() {
+                if ui.small_button("Open script").clicked() {
                     open_path(&ep.script());
                 }
             });
             ui.separator();
             let info = self.info.clone().unwrap_or_default();
-            egui::CollapsingHeader::new(format!("Adegan ({})", info.scenes.len())).default_open(true).show(ui, |ui| {
+            egui::CollapsingHeader::new(format!("Scenes ({})", info.scenes.len())).default_open(true).show(ui, |ui| {
                 let cur = info.scene_at(self.t);
                 for (i, s) in info.scenes.iter().enumerate() {
                     let sel = cur == Some(i);
@@ -1310,16 +1414,16 @@ impl OpmApp {
                         self.add_ctx(Ctx::Scene { name: s.func.clone(), start: s.start, end: s.end, file: s.file.clone(), line: s.line, note: s.note.clone() });
                     }
                     r.context_menu(|ui| {
-                        if ui.button("Tambah ke konteks Claude").clicked() {
+                        if ui.button("Add to Claude context").clicked() {
                             self.add_ctx(Ctx::Scene { name: s.func.clone(), start: s.start, end: s.end, file: s.file.clone(), line: s.line, note: s.note.clone() });
                             ui.close();
                         }
                     });
                 }
-                ui.label(egui::RichText::new("klik = lompat, klik ganda = kirim ke konteks").small().color(MUTED));
+                ui.label(egui::RichText::new("click = jump, double-click = add to context").small().color(MUTED));
             });
-            egui::CollapsingHeader::new("Lapisan di frame ini").default_open(true).show(ui, |ui| self.layers_list(ui));
-            egui::CollapsingHeader::new(format!("Komponen ({})", self.comps.len())).default_open(true).show(ui, |ui| {
+            egui::CollapsingHeader::new("Layers in this frame").default_open(true).show(ui, |ui| self.layers_list(ui));
+            egui::CollapsingHeader::new(format!("Components ({})", self.comps.len())).default_open(true).show(ui, |ui| {
                 let comps = self.comps.clone();
                 let w = ui.available_width();
                 let cols = ((w / 118.0).floor() as usize).max(1);
@@ -1341,7 +1445,7 @@ impl OpmApp {
                             if resp.hovered() {
                                 p.rect_stroke(r, 6.0, Stroke::new(1.5, ACCENT2), StrokeKind::Inside);
                             }
-                            let resp = resp.on_hover_text(format!("{}({})\n{}:{}\n{}\nklik = kirim ke konteks", c.name, c.params.join(", "), c.file, c.line, c.doc));
+                            let resp = resp.on_hover_text(format!("{}({})\n{}:{}\n{}\nclick = add to context", c.name, c.params.join(", "), c.file, c.line, c.doc));
                             if resp.clicked() {
                                 self.add_ctx(Ctx::Component { name: c.name.clone(), file: c.file.clone(), line: c.line, doc: c.doc.clone() });
                             }
@@ -1353,7 +1457,7 @@ impl OpmApp {
                     }
                 });
             });
-            egui::CollapsingHeader::new(format!("Model 3D ({})", self.m3d_files.len())).default_open(false).show(ui, |ui| {
+            egui::CollapsingHeader::new(format!("3D models ({})", self.m3d_files.len())).default_open(false).show(ui, |ui| {
                 for f in self.m3d_files.clone() {
                     if ui.selectable_label(self.m3d_sel.as_deref() == Some(&f), &f).clicked() {
                         self.m3d_sel = Some(f);
@@ -1362,7 +1466,7 @@ impl OpmApp {
                     }
                 }
                 if self.m3d_files.is_empty() {
-                    ui.label(egui::RichText::new("belum ada; minta Claude membuat model di folder 3d/").small().color(MUTED));
+                    ui.label(egui::RichText::new("none yet; ask Claude to build a model in the 3d/ folder").small().color(MUTED));
                 }
             });
         });
@@ -1370,7 +1474,7 @@ impl OpmApp {
 
     fn layers_list(&mut self, ui: &mut egui::Ui) {
         if self.frame_ops.is_empty() {
-            ui.label(egui::RichText::new(if self.playing { "dijeda untuk melihat lapisan" } else { "arahkan kursor di monitor untuk melihat lapisan" }).small().color(MUTED));
+            ui.label(egui::RichText::new(if self.playing { "paused to inspect layers" } else { "hover the preview to inspect layers" }).small().color(MUTED));
             return;
         }
         // kelompokkan per label (komponen) dengan kotak gabungan
@@ -1409,9 +1513,9 @@ impl OpmApp {
     fn right_panel(&mut self, ui: &mut egui::Ui) {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.right_tab, RightTab::Claude, "💬 Claude");
-            ui.selectable_value(&mut self.right_tab, RightTab::Lapisan, format!("◈ Hasil klik ({})", self.pick_hits.len()));
-            ui.selectable_value(&mut self.right_tab, RightTab::Perubahan, format!("↺ Checkpoint ({})", self.checkpoints.len()));
+            ui.selectable_value(&mut self.right_tab, RightTab::Claude, "Chat");
+            ui.selectable_value(&mut self.right_tab, RightTab::Lapisan, format!("Picked layers ({})", self.pick_hits.len()));
+            ui.selectable_value(&mut self.right_tab, RightTab::Perubahan, format!("Checkpoints ({})", self.checkpoints.len()));
         });
         ui.separator();
         match self.right_tab {
@@ -1423,7 +1527,7 @@ impl OpmApp {
 
     fn hits_panel(&mut self, ui: &mut egui::Ui) {
         if self.pick_hits.is_empty() {
-            ui.label(egui::RichText::new("Klik objek di monitor. Semua lapisan di titik itu muncul di sini, dari yang paling atas.").color(MUTED));
+            ui.label(egui::RichText::new("Click an object in the preview. Every layer at that point is listed here, topmost first.").color(MUTED));
             return;
         }
         let t = self.pick_at.map(|p| p.0).unwrap_or(self.t);
@@ -1436,7 +1540,7 @@ impl OpmApp {
                         ui.label(egui::RichText::new(&h.label).strong());
                         ui.label(egui::RichText::new(&h.kind).small().color(MUTED));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("+ konteks").clicked() {
+                            if ui.small_button("+ context").clicked() {
                                 self.add_hit(h, t);
                             }
                         });
@@ -1450,11 +1554,11 @@ impl OpmApp {
     }
 
     fn checkpoint_panel(&mut self, ui: &mut egui::Ui) {
-        ui.label(egui::RichText::new("Sebelum tiap giliran Claude, berkas episode disalin ke .oputmaze/checkpoints.").small().color(MUTED));
-        if ui.add_enabled(self.ep.is_some(), egui::Button::new("Buat checkpoint sekarang")).clicked() {
+        ui.label(egui::RichText::new("Before every Claude turn the episode files are copied to .oputmaze/checkpoints.").small().color(MUTED));
+        if ui.add_enabled(self.ep.is_some(), egui::Button::new("Create checkpoint now")).clicked() {
             self.make_checkpoint("manual");
         }
-        if !self.last_diff.is_empty() && ui.button(format!("Lihat perubahan terakhir ({} berkas)", self.last_diff.len())).clicked() {
+        if !self.last_diff.is_empty() && ui.button(format!("View last changes ({} files)", self.last_diff.len())).clicked() {
             self.show_diff = true;
         }
         ui.separator();
@@ -1464,7 +1568,7 @@ impl OpmApp {
                 ui.horizontal(|ui| {
                     ui.label(&c.label);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("Kembalikan").on_hover_text("Salin berkas checkpoint ini kembali ke episode").clicked() {
+                        if ui.small_button("Restore").on_hover_text("Copy this checkpoint back into the episode").clicked() {
                             restore = Some(i);
                         }
                     });
@@ -1477,185 +1581,212 @@ impl OpmApp {
     }
 
     fn claude_panel(&mut self, ui: &mut egui::Ui) {
-        // keranjang konteks
+        let info = self.info.clone().unwrap_or_default();
+        // ---- header
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("Konteks").strong());
-            ui.label(egui::RichText::new("(ikut ke pesan berikutnya)").small().color(MUTED));
+            let alive = self.claude.is_some() || self.session_id.is_some();
+            theme::status_dot(ui, if self.busy { ACCENT } else if alive { OK } else { MUTED });
+            ui.label(theme::semi("Claude", 15.0));
+            if !self.claude_model.is_empty() {
+                theme::pill(ui, &self.claude_model.clone(), MUTED, BG2);
+            }
+            theme::right_aligned(ui, |ui| {
+                if (alive || !self.chat.is_empty()) && theme::ghost_button(ui, "＋ New chat").on_hover_text("Start a fresh conversation with Claude").clicked() {
+                    self.stop_claude();
+                    self.session_id = None;
+                    self.chat.clear();
+                }
+            });
+        });
+        ui.add_space(2.0);
+
+        // ---- composer (bottom, fixed)
+        let mut send = false;
+        let mut stop = false;
+        let mut remove = None;
+        let mut remove_p = None;
+        let mut quick_pick: Option<&'static str> = None;
+        let composer_id = egui::Id::new("composer-input");
+        let mut act = None;
+        let elapsed = self.turn_started.map(|s| s.elapsed().as_secs_f32()).unwrap_or(0.0);
+        // transcript first, sized from the composer height measured last frame
+        let h_id = egui::Id::new("composer-h");
+        let last_h = ui.data(|d| d.get_temp::<f32>(h_id)).unwrap_or(190.0);
+        let chat_h = (ui.available_height() - last_h - 8.0).max(80.0);
+        let mut area = egui::ScrollArea::vertical().id_salt("chat-scroll").max_height(chat_h).stick_to_bottom(!self.chat.is_empty() || self.busy).auto_shrink([false, false]);
+        if self.chat.is_empty() && !self.busy {
+            area = area.vertical_scroll_offset(0.0);
+        }
+        area.show(ui, |ui| {
+            ui.add_space(4.0);
+            act = chat_ui::messages(ui, &self.chat, self.busy, &self.live_text, elapsed, self.ep.is_some(), &SUGGESTIONS);
+            ui.add_space(8.0);
+        });
+        ui.add_space(4.0);
+        let comp = ui.vertical(|ui| {
+            ui.set_width(ui.available_width());
             if !self.basket.is_empty() || !self.proposals.is_empty() {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("kosongkan").clicked() {
-                        self.basket.clear();
-                        self.proposals.clear();
+                ui.horizontal(|ui| {
+                    theme::section_label(ui, "Attached context");
+                    theme::right_aligned(ui, |ui| {
+                        if theme::ghost_button(ui, "Clear").clicked() {
+                            self.basket.clear();
+                            self.proposals.clear();
+                        }
+                    });
+                });
+                ui.horizontal_wrapped(|ui| {
+                    for (i, c) in self.basket.iter().enumerate() {
+                        let r = theme::pill(ui, &format!("{}  ×", c.title()), ACCENT, theme::accent_tint(0.16)).on_hover_text(c.describe(info.w, info.h));
+                        if r.clicked() {
+                            remove = Some(i);
+                        }
+                    }
+                    for (i, p) in self.proposals.iter().enumerate() {
+                        let r = theme::pill(ui, &format!("⇄ {}  ×", p.text), ACCENT2, ACCENT2.gamma_multiply(0.16));
+                        if r.clicked() {
+                            remove_p = Some(i);
+                        }
                     }
                 });
             }
-        });
-        let mut remove = None;
-        let mut remove_p = None;
-        ui.horizontal_wrapped(|ui| {
-            if self.basket.is_empty() && self.proposals.is_empty() {
-                ui.label(egui::RichText::new("klik objek di monitor, adegan, komponen, atau item timeline").small().color(MUTED));
-            }
-            let info = self.info.clone().unwrap_or_default();
-            for (i, c) in self.basket.iter().enumerate() {
-                let r = ui.add(egui::Button::new(egui::RichText::new(format!("{}  ✖", c.title())).size(12.0)).fill(ACCENT.linear_multiply(0.25)).corner_radius(10.0));
-                let r = r.on_hover_text(c.describe(info.w, info.h));
-                if r.clicked() {
-                    remove = Some(i);
+            ui.add_space(2.0);
+            // quick actions (the empty state already offers suggestions)
+            if !self.chat.is_empty() || self.busy {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(5.0, 5.0);
+                for (lbl, tmpl) in QUICK_ACTIONS {
+                    let r = ui.add(egui::Button::new(egui::RichText::new(lbl).size(11.5).color(MUTED)).fill(egui::Color32::TRANSPARENT).stroke(Stroke::new(1.0, theme::STROKE)).corner_radius(CornerRadius::same(14)));
+                    if r.clicked() {
+                        quick_pick = Some(tmpl);
+                    }
                 }
+            });
             }
-            for (i, p) in self.proposals.iter().enumerate() {
-                let r = ui.add(egui::Button::new(egui::RichText::new(format!("⇄ {}  ✖", p.text)).size(12.0)).fill(ACCENT2.linear_multiply(0.25)).corner_radius(10.0));
-                if r.clicked() {
-                    remove_p = Some(i);
-                }
+            ui.add_space(2.0);
+            // Enter sends, Shift+Enter inserts a newline.
+            let focused = ui.memory(|m| m.has_focus(composer_id));
+            if focused && !self.busy && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift) {
+                ui.input_mut(|i| {
+                    let m = i.modifiers;
+                    i.consume_key(m, egui::Key::Enter)
+                });
+                send = true;
             }
+            let frame_stroke = if focused { Stroke::new(1.0, ACCENT.gamma_multiply(0.8)) } else { Stroke::new(1.0, theme::STROKE) };
+            egui::Frame::new().fill(BG2).stroke(frame_stroke).corner_radius(CornerRadius::same(14)).inner_margin(egui::Margin { left: 12, right: 8, top: 8, bottom: 8 }).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let hint = if self.ep.is_some() { "Describe the change you want…" } else { "Open an episode to start" };
+                ui.add_enabled(
+                    self.ep.is_some(),
+                    egui::TextEdit::multiline(&mut self.input).id(composer_id).frame(egui::Frame::NONE).desired_rows(2).desired_width(f32::INFINITY).hint_text(hint),
+                );
+                ui.horizontal(|ui| {
+                    ui.label(theme::muted("Enter to send · Shift+Enter for a new line"));
+                    theme::right_aligned(ui, |ui| {
+                        if self.busy {
+                            if theme::outline_button(ui, true, "■  Stop").clicked() {
+                                stop = true;
+                            }
+                        } else if theme::primary_button(ui, self.ep.is_some() && !self.input.trim().is_empty(), "Send  ↑").clicked() {
+                            send = true;
+                        }
+                    });
+                });
+            });
         });
+        ui.data_mut(|d| d.insert_temp(h_id, comp.response.rect.height()));
         if let Some(i) = remove {
             self.basket.remove(i);
         }
         if let Some(i) = remove_p {
             self.proposals.remove(i);
         }
-        ui.add_space(4.0);
-        ui.horizontal_wrapped(|ui| {
-            let quick = [
-                ("🖼 Ganti ilustrasi", "Ganti ilustrasi pada pilihan ini dengan: "),
-                ("⏱ Geser timing", "Geser timing pilihan ini supaya pas dengan kata narasi: "),
-                ("🎥 Gerak kamera", "Ubah gerak kamera di adegan ini: "),
-                ("💡 Ubah konsep", "Ubah konsep adegan ini menjadi: "),
-                ("📦 Jadikan 3D", "Buat versi 3D untuk pilihan ini (model Sculta di 3d/, layer opm.model3d): "),
-                ("🔍 Cek frame", "Periksa frame di sekitar playhead (render gambar diam, lalu lihat): ada teks terpotong, objek keluar bingkai, atau tabrakan dengan takarir? Perbaiki yang salah."),
-            ];
-            for (lbl, tmpl) in quick {
-                if ui.small_button(lbl).clicked() {
-                    self.input = tmpl.to_string();
-                }
+        if let Some(t) = quick_pick {
+            self.input = t.to_string();
+            ui.memory_mut(|m| m.request_focus(composer_id));
+        }
+        if stop {
+            self.stop_claude();
+        }
+        if send {
+            self.send_to_claude();
+        }
+
+        match act {
+            Some(chat_ui::ChatAction::Prompt(p)) => {
+                self.input = p;
+                ui.memory_mut(|m| m.request_focus(composer_id));
             }
-        });
-        ui.separator();
-        // percakapan
-        let input_h = 92.0;
-        let avail = ui.available_height() - input_h - 30.0;
-        egui::ScrollArea::vertical().max_height(avail.max(80.0)).stick_to_bottom(true).auto_shrink([false, false]).show(ui, |ui| {
-            if self.chat.is_empty() {
-                ui.label(egui::RichText::new("Claude Code mengedit kode adegan; kamu menonton dan mengarahkan.\n\n1. Klik objek di monitor (atau adegan/komponen) → masuk konteks.\n2. Pilih jenis edit atau tulis permintaan.\n3. Setelah Claude selesai, pratinjau dimuat ulang. Checkpoint dibuat otomatis.").color(MUTED));
-            }
-            for c in &self.chat {
-                match c {
-                    Chat::User { text, chips } => {
-                        egui::Frame::new().fill(BG2).corner_radius(8.0).inner_margin(8.0).show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            if !chips.is_empty() {
-                                ui.label(egui::RichText::new(chips.join("   ")).small().color(ACCENT));
-                            }
-                            ui.label(text);
-                        });
-                    }
-                    Chat::Assistant(t) => {
-                        ui.label(t);
-                    }
-                    Chat::Tool { name, summary } => {
-                        ui.label(egui::RichText::new(format!("⚙ {name}  {summary}")).monospace().size(11.0).color(MUTED));
-                    }
-                    Chat::ToolErr(t) => {
-                        ui.label(egui::RichText::new(format!("⚠ {t}")).size(11.0).color(Color32::from_rgb(230, 150, 90)));
-                    }
-                    Chat::Result { ok, cost, secs } => {
-                        ui.label(egui::RichText::new(format!("{} selesai dalam {:.0} dtk{}", if *ok { "✔" } else { "✖" }, secs, if *cost > 0.0 { format!(" · ${cost:.3}") } else { String::new() })).small().color(MUTED));
-                    }
-                    Chat::Changes { files } => {
-                        egui::Frame::new().fill(Color32::from_rgb(28, 44, 34)).corner_radius(6.0).inner_margin(6.0).show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.label(egui::RichText::new("Berkas berubah (pratinjau dimuat ulang):").small());
-                            for (f, a, r) in files {
-                                ui.label(egui::RichText::new(format!("{f}  +{a} −{r}")).monospace().size(11.0));
-                            }
-                        });
-                    }
-                    Chat::System(t) => {
-                        ui.label(egui::RichText::new(t).small().italics().color(MUTED));
-                    }
-                    Chat::Error(t) => {
-                        ui.label(egui::RichText::new(t).color(Color32::from_rgb(240, 110, 110)));
-                    }
-                }
-                ui.add_space(4.0);
-            }
-            if self.busy {
-                if !self.live_text.is_empty() {
-                    ui.label(&self.live_text);
-                }
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(egui::RichText::new("Claude bekerja…").color(MUTED));
-                });
-            }
-        });
-        ui.separator();
-        let te = egui::TextEdit::multiline(&mut self.input).desired_rows(3).desired_width(f32::INFINITY).hint_text("Contoh: ganti batu ini jadi tebing karang, muncul saat kata \"batu\"");
-        let r = ui.add_sized([ui.available_width(), 64.0], te);
-        let enter = r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter) && (i.modifiers.ctrl || i.modifiers.command));
-        ui.horizontal(|ui| {
-            if self.busy {
-                if ui.button("■ Hentikan").clicked() {
-                    self.stop_claude();
-                }
-            } else if ui.add_enabled(self.ep.is_some() && !self.input.trim().is_empty(), egui::Button::new(egui::RichText::new("Kirim ke Claude").strong()).fill(ACCENT.linear_multiply(0.7))).clicked() || enter {
-                self.send_to_claude();
-            }
-            ui.label(egui::RichText::new("Ctrl+Enter").small().color(MUTED));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if self.session_id.is_some() && ui.small_button("Sesi baru").on_hover_text("Mulai percakapan Claude baru").clicked() {
-                    self.stop_claude();
-                    self.session_id = None;
-                    self.chat.push(Chat::System("Sesi Claude baru.".into()));
-                }
-                let m = if self.claude_model.is_empty() { String::new() } else { self.claude_model.clone() };
-                ui.label(egui::RichText::new(m).small().color(MUTED));
-            });
-        });
+            Some(chat_ui::ChatAction::OpenDiff) => self.show_diff = true,
+            None => {}
+        }
+        if self.busy {
+            ui.ctx().request_repaint();
+        }
     }
 
-    // ------------------------------------------------------------ timeline
     fn timeline(&mut self, ui: &mut egui::Ui) {
         let info = self.info.clone().unwrap_or_default();
         let end = info.end.max(0.1);
         ui.horizontal(|ui| {
-            if ui.button(if self.playing { "⏸" } else { "▶" }).on_hover_text("Spasi").clicked() {
+            if ui.button(if self.playing { "⏸" } else { "▶" }).on_hover_text("Space").clicked() {
                 self.toggle_play();
             }
             if ui.button("⏮").clicked() {
                 self.seek(0.0);
             }
-            if ui.button("◀").on_hover_text("mundur 1 frame (←)").clicked() {
+            if ui.button("◀").on_hover_text("back 1 frame (←)").clicked() {
                 self.seek(self.t - 1.0 / info.fps.max(1.0));
             }
-            if ui.button("▶|").on_hover_text("maju 1 frame (→)").clicked() {
+            if ui.button("▶|").on_hover_text("forward 1 frame (→)").clicked() {
                 self.seek(self.t + 1.0 / info.fps.max(1.0));
             }
             ui.label(egui::RichText::new(format!("{} / {}", fmt_t(self.t), fmt_t(end))).monospace());
             ui.separator();
             ui.label("Zoom");
             ui.add(egui::Slider::new(&mut self.zoom, 1.0..=12.0).logarithmic(true).show_value(false));
-            if ui.small_button("+ rentang ±1 dtk").on_hover_text("Kirim rentang waktu di sekitar playhead ke konteks").clicked() {
+            if ui.small_button("+ range ±1 s").on_hover_text("Add the time range around the playhead to the context").clicked() {
                 self.add_ctx(Ctx::Range { t0: (self.t - 1.0).max(0.0), t1: (self.t + 1.0).min(end) });
             }
+            ui.label(egui::RichText::new("Help").small().color(MUTED)).on_hover_text("Click = jump · drag a scene edge / camera key / overlay = timing proposal · double-click = add to context\nLayer rows: click = select (highlighted in the preview) · double-click or + = add to Claude's context\nBright bar = moving (box changes), dim bar = holding, diamonds = motion start/end");
+            ui.checkbox(&mut self.layers_all, "All scenes").on_hover_text("Show the layers of every scene, not only the scene at the playhead");
             if self.audio.as_ref().is_some_and(|a| !a.available()) {
-                ui.label(egui::RichText::new("(tidak ada perangkat audio)").small().color(MUTED));
+                ui.label(egui::RichText::new("(no audio device)").small().color(MUTED));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if !self.proposals.is_empty() {
-                    ui.label(egui::RichText::new(format!("{} usulan timing menunggu dikirim ke Claude", self.proposals.len())).color(ACCENT2));
+                    ui.label(egui::RichText::new(format!("{} timing proposals waiting to be sent to Claude", self.proposals.len())).color(ACCENT2));
                 }
             });
         });
-        let label_w = 92.0;
-        let tracks = ["Adegan", "Kamera", "Stiker/teks", "Narasi", "Audio"];
-        let track_h = 30.0;
+        let label_w = 150.0;
+        let tracks = ["Scenes", "Camera", "Overlays", "Narration", "Audio"];
+        let track_h = 26.0;
+        let sec_h = 18.0;
+        let n_tracks = if self.sec_overview { tracks.len() } else { 1 };
         let ruler_h = 20.0;
-        let total_h = ruler_h + track_h * tracks.len() as f32 + 6.0;
-        egui::ScrollArea::horizontal().auto_shrink([false, true]).show(ui, |ui| {
+        let cur_scene = info.scene_at(self.t).and_then(|i| info.scenes.get(i)).map(|s| s.func.clone());
+        let mut groups: Vec<(String, Vec<usize>)> = vec![];
+        {
+            let mut names: Vec<Option<String>> = info.scenes.iter().map(|s| Some(s.func.clone())).collect();
+            names.push(None);
+            for nm in names {
+                if !self.layers_all && nm.is_some() && nm != cur_scene {
+                    continue;
+                }
+                let idx: Vec<usize> = self.layer_rows.iter().enumerate().filter(|(_, r)| r.item.scene == nm).map(|(i, _)| i).collect();
+                if !idx.is_empty() {
+                    groups.push((nm.unwrap_or_else(|| "Global (outside scenes)".into()), idx));
+                }
+            }
+        }
+        if !self.sec_layers {
+            groups.clear();
+        }
+        let layer_h = 24.0 + groups.iter().map(|(g, v)| 16.0 + if self.grp_collapsed.contains(g) { 0.0 } else { 20.0 * v.len() as f32 }).sum::<f32>();
+        let total_h = ruler_h + sec_h + track_h * n_tracks as f32 + 6.0 + layer_h;
+        egui::ScrollArea::both().auto_shrink([false, false]).max_height(ui.available_height()).show(ui, |ui| {
             let view_w = (ui.available_width() - label_w).max(100.0);
             let px_per_s = view_w / end * self.zoom;
             let width = label_w + end * px_per_s + 20.0;
@@ -1675,8 +1806,8 @@ impl OpmApp {
                 painter.line_segment([Pos2::new(x, r.top() + ruler_h), Pos2::new(x, r.bottom())], Stroke::new(1.0, Color32::from_gray(32)));
                 s += step;
             }
-            let track_y = |i: usize| r.top() + ruler_h + i as f32 * track_h;
-            for (i, name) in tracks.iter().enumerate() {
+            let track_y = |i: usize| r.top() + ruler_h + sec_h + i as f32 * track_h;
+            for (i, name) in tracks.iter().enumerate().take(n_tracks) {
                 let y = track_y(i);
                 painter.rect_filled(Rect::from_min_size(Pos2::new(r.left(), y), Vec2::new(label_w - 4.0, track_h - 2.0)), 3.0, BG2);
                 painter.text(Pos2::new(r.left() + 6.0, y + track_h / 2.0), Align2::LEFT_CENTER, *name, FontId::proportional(12.0), Color32::from_gray(200));
@@ -1690,6 +1821,19 @@ impl OpmApp {
             };
             let mut hovered_item: Option<(DragKind, f32, String)> = None;
             let mut add: Option<Ctx> = None;
+            let mut layer_tip: Option<String> = None;
+            let mut layer_hover_now: Option<String> = None;
+            let mut layer_click: Option<(String, Option<f32>)> = None;
+            let mut hdr_click: Option<u8> = None;
+            {
+                let hy = r.top() + ruler_h;
+                let band = Rect::from_min_size(Pos2::new(r.left(), hy), Vec2::new(r.width().max(width), sec_h));
+                painter.rect_filled(band, 0.0, BG1);
+                painter.text(Pos2::new(r.left() + 8.0, hy + sec_h / 2.0), Align2::LEFT_CENTER, format!("{} OVERVIEW", if self.sec_overview { "▾" } else { "▸" }), FontId::proportional(11.0), Color32::from_gray(170));
+                if resp.clicked() && pointer.is_some_and(|p| band.contains(p)) {
+                    hdr_click = Some(0);
+                }
+            }
 
             // adegan
             let y = track_y(0);
@@ -1710,12 +1854,13 @@ impl OpmApp {
                 }
                 if let Some(p) = pointer {
                     if i > 0 && edge.contains(p) {
-                        hovered_item = Some((DragKind::SceneStart(i), sc.start, format!("mulai {} {:.2} dtk — seret untuk usul geser", sc.func, sc.start)));
+                        hovered_item = Some((DragKind::SceneStart(i), sc.start, format!("start of {} at {:.2} s — drag to propose a move", sc.func, sc.start)));
                     } else if rr.contains(p) && hovered_item.is_none() && resp.double_clicked() {
                         add = Some(Ctx::Scene { name: sc.func.clone(), start: sc.start, end: sc.end, file: sc.file.clone(), line: sc.line, note: sc.note.clone() });
                     }
                 }
             }
+            if n_tracks > 1 {
             // kamera
             let y = track_y(1);
             for (ci, cam) in self.probe.cameras.iter().enumerate() {
@@ -1734,7 +1879,7 @@ impl OpmApp {
                     painter.add(egui::Shape::convex_polygon(vec![c + Vec2::new(0.0, -d), c + Vec2::new(d, 0.0), c + Vec2::new(0.0, d), c + Vec2::new(-d, 0.0)], ACCENT2, Stroke::NONE));
                     if let Some(p) = pointer {
                         if (p - c).length() < 8.0 {
-                            hovered_item = Some((DragKind::CamKey(ci, ki), k[0], format!("kamera {} kunci {}: {:.2} dtk, zoom {:.2} ({}:{})", cam.scene, ki + 1, k[0], k[1], cam.file, cam.line)));
+                            hovered_item = Some((DragKind::CamKey(ci, ki), k[0], format!("camera {} key {}: {:.2} s, zoom {:.2} ({}:{})", cam.scene, ki + 1, k[0], k[1], cam.file, cam.line)));
                             if resp.double_clicked() {
                                 add = Some(Ctx::Camera { scene: cam.scene.clone(), file: cam.file.clone(), line: cam.line, keys: cam.keys.clone() });
                             }
@@ -1755,7 +1900,7 @@ impl OpmApp {
                     painter.with_clip_rect(rr).text(rr.left_center() + Vec2::new(4.0, 0.0), Align2::LEFT_CENTER, &ov.text, FontId::proportional(11.0), Color32::WHITE);
                     if let Some(p) = pointer {
                         if rr.contains(p) {
-                            hovered_item = Some((DragKind::Overlay(oi), ov.at.unwrap_or(sp[0]), format!("{} \"{}\" ({}:{}) — seret untuk usul geser", ov.kind, ov.text, ov.file, ov.line)));
+                            hovered_item = Some((DragKind::Overlay(oi), ov.at.unwrap_or(sp[0]), format!("{} \"{}\" ({}:{}) — drag to propose a move", ov.kind, ov.text, ov.file, ov.line)));
                             if resp.double_clicked() {
                                 add = Some(Ctx::Overlay { kind: ov.kind.clone(), text: ov.text.clone(), at: ov.at, file: ov.file.clone(), line: ov.line });
                             }
@@ -1774,7 +1919,7 @@ impl OpmApp {
                 }
                 if let Some(p) = pointer {
                     if rr.contains(p) {
-                        hovered_item.get_or_insert((DragKind::Overlay(usize::MAX), w.s, format!("\"{}\" {:.2}–{:.2} dtk (kalimat {})", w.w, w.s, w.e, w.si.unwrap_or(-1))));
+                        hovered_item.get_or_insert((DragKind::Overlay(usize::MAX), w.s, format!("\"{}\" {:.2}–{:.2} s (sentence {})", w.w, w.s, w.e, w.si.unwrap_or(-1))));
                         if resp.double_clicked() {
                             add = Some(Ctx::Word { i: wi, w: w.w.clone(), s: w.s, e: w.e, si: w.si });
                         }
@@ -1797,7 +1942,134 @@ impl OpmApp {
                     i += stride;
                 }
             } else if !self.ep.as_ref().is_some_and(|e| e.audio().is_some()) {
-                painter.text(Pos2::new(x0 + 6.0, y + track_h / 2.0), Align2::LEFT_CENTER, "tidak ada audio narasi", FontId::proportional(11.0), MUTED);
+                painter.text(Pos2::new(x0 + 6.0, y + track_h / 2.0), Align2::LEFT_CENTER, "no narration audio", FontId::proportional(11.0), MUTED);
+            }
+            }
+            // layer per komponen
+            {
+                let ly = track_y(n_tracks) + 6.0;
+                let rows_top = ly + 24.0;
+                let full_w = r.width().max(width);
+                // pita adegan sebagai penanda bagian
+                painter.rect_filled(Rect::from_min_size(Pos2::new(r.left(), ly), Vec2::new(full_w, 20.0)), 0.0, BG1);
+                for (si, sc) in info.scenes.iter().enumerate() {
+                    let band = Rect::from_min_max(Pos2::new(tx(sc.start), ly), Pos2::new(tx(sc.end), ly + 20.0));
+                    painter.rect_filled(band, 0.0, if si % 2 == 0 { Color32::from_rgb(40, 34, 30) } else { Color32::from_rgb(30, 31, 38) });
+                    painter.with_clip_rect(band).text(band.left_center() + Vec2::new(6.0, 0.0), Align2::LEFT_CENTER, &sc.func, FontId::proportional(10.5), Color32::from_gray(150));
+                }
+                let head = if self.layer_next < self.layer_times.len() {
+                    format!("{} LAYERS · {}/{}", if self.sec_layers { "▾" } else { "▸" }, self.layer_next, self.layer_times.len())
+                } else {
+                    format!("{} LAYERS · {}", if self.sec_layers { "▾" } else { "▸" }, self.layer_rows.len())
+                };
+                let ghead = Rect::from_min_size(Pos2::new(r.left(), ly), Vec2::new(label_w - 4.0, 20.0));
+                painter.rect_filled(ghead, 0.0, BG1);
+                painter.text(Pos2::new(r.left() + 8.0, ly + 10.0), Align2::LEFT_CENTER, head, FontId::proportional(11.0), Color32::from_gray(170));
+                if resp.clicked() && pointer.is_some_and(|p| ghead.contains(p)) {
+                    hdr_click = Some(1);
+                }
+                // garis putus-putus batas adegan menembus semua layer
+                let guide = Stroke::new(1.0, Color32::from_gray(64));
+                for sc in info.scenes.iter().skip(1) {
+                    let x = tx(sc.start);
+                    painter.add(egui::Shape::dashed_line(&[Pos2::new(x, ly + 20.0), Pos2::new(x, r.bottom())], guide, 4.0, 4.0));
+                }
+                let mut y = rows_top;
+                let mut grp_toggle: Option<String> = None;
+                for (gname, idxs) in &groups {
+                    let collapsed = self.grp_collapsed.contains(gname);
+                    let gh = Rect::from_min_size(Pos2::new(r.left(), y), Vec2::new(full_w, 16.0));
+                    painter.rect_filled(gh, 0.0, Color32::from_rgb(24, 25, 31));
+                    painter.text(Pos2::new(r.left() + 8.0, y + 8.0), Align2::LEFT_CENTER, format!("{} {gname} · {}", if collapsed { "▸" } else { "▾" }, idxs.len()), FontId::proportional(11.0), Color32::from_gray(185));
+                    if resp.clicked() && pointer.is_some_and(|p| gh.contains(p)) {
+                        grp_toggle = Some(gname.clone());
+                    }
+                    y += 16.0;
+                    if collapsed {
+                        continue;
+                    }
+                    if let Some(sc) = info.scenes.iter().find(|s| &s.func == gname) {
+                        let tint = Rect::from_min_max(Pos2::new(tx(sc.start), y), Pos2::new(tx(sc.end), y + 20.0 * idxs.len() as f32));
+                        painter.rect_filled(tint, 0.0, ACCENT.linear_multiply(0.045));
+                    }
+                    for &ri in idxs {
+                        let row = &self.layer_rows[ri];
+                        let dup = self.layer_rows.iter().filter(|o| o.item.scene == row.item.scene && o.item.name == row.item.name).count() > 1;
+                        let shown_name = match row.item.key.rsplit(':').next() {
+                            Some(l) if dup && l.chars().all(|c| c.is_ascii_digit()) => format!("{} · L{l}", row.item.name),
+                            _ => row.item.name.clone(),
+                        };
+                        let segs = row.segments(&self.layer_times, end);
+                        let color = layer_color(&row.item.name);
+                        let row_rect = Rect::from_min_size(Pos2::new(r.left(), y), Vec2::new(full_w, 20.0));
+                        let selected = self.layer_sel.as_deref() == Some(row.item.key.as_str());
+                        let present = segs.iter().any(|s| s.t0 <= self.t && self.t < s.t1);
+                        let mid = y + 10.0;
+                        if selected {
+                            painter.rect_filled(row_rect, 0.0, ACCENT.linear_multiply(0.12));
+                        }
+                        painter.line_segment([Pos2::new(r.left(), y + 19.5), Pos2::new(r.left() + full_w, y + 19.5)], Stroke::new(1.0, Color32::from_gray(26)));
+                        painter.rect_filled(Rect::from_min_size(Pos2::new(r.left(), y), Vec2::new(label_w - 4.0, 20.0)), 0.0, BG2.linear_multiply(0.6));
+                        painter.circle_filled(Pos2::new(r.left() + 10.0, mid), 3.5, color);
+                        let gut = Rect::from_min_size(Pos2::new(r.left() + 18.0, y), Vec2::new(label_w - 40.0, 20.0));
+                        painter.with_clip_rect(gut).text(Pos2::new(gut.left(), mid), Align2::LEFT_CENTER, &shown_name, FontId::proportional(11.0), if present { Color32::WHITE } else { MUTED });
+                        painter.text(Pos2::new(r.left() + label_w - 14.0, mid), Align2::CENTER_CENTER, "+", FontId::proportional(14.0), if selected { ACCENT } else { MUTED });
+                        // garis sambung antar keyframe animasi
+                        let moving: Vec<&LayerSeg> = segs.iter().filter(|s| s.moving).collect();
+                        if let (Some(f), Some(l)) = (moving.first(), moving.last()) {
+                            painter.add(egui::Shape::dashed_line(&[Pos2::new(tx(f.t0), mid), Pos2::new(tx(l.t1), mid)], Stroke::new(1.0, color.linear_multiply(0.7)), 3.0, 3.0));
+                        }
+                        for sg in &segs {
+                            let a = tx(sg.t0);
+                            let rr = Rect::from_min_max(Pos2::new(a, y + 4.0), Pos2::new(tx(sg.t1).max(a + 3.0), y + 16.0));
+                            painter.rect_filled(rr, 3.0, if sg.moving { color } else { color.linear_multiply(0.38) });
+                            if sg.moving {
+                                painter.line_segment([Pos2::new(rr.left(), mid), Pos2::new(rr.right(), mid)], Stroke::new(1.5, Color32::from_white_alpha(170)));
+                                for x in [rr.left(), rr.right()] {
+                                    let c = Pos2::new(x, mid);
+                                    painter.add(egui::Shape::convex_polygon(vec![c + Vec2::new(0.0, -4.0), c + Vec2::new(4.0, 0.0), c + Vec2::new(0.0, 4.0), c + Vec2::new(-4.0, 0.0)], Color32::WHITE, Stroke::NONE));
+                                }
+                            }
+                        }
+                        if let Some(p) = pointer {
+                            if row_rect.contains(p) {
+                                layer_hover_now = Some(row.item.key.clone());
+                                let (t0, t1) = row.span(&self.layer_times, end).unwrap_or((0.0, 0.0));
+                                let moves: Vec<String> = segs.iter().filter(|s| s.moving).map(|s| format!("{:.1}–{:.1}", s.t0, s.t1)).collect();
+                                layer_tip = Some(format!(
+                                    "{} · visible {:.1}–{:.1} s · {}{}\nClick = select · double-click or + = add to Claude's context",
+                                    shown_name, t0, t1,
+                                    if moves.is_empty() { "static".to_string() } else { format!("animated {} s", moves.join(", ")) },
+                                    row.item.frames.first().map(|f| format!(" · {}:{}", f.file, f.line)).unwrap_or_default()
+                                ));
+                                if resp.double_clicked() || (resp.clicked() && p.x > r.left() + label_w - 24.0 && p.x < x0) {
+                                    add = Some(row.to_ctx(&self.layer_times, end));
+                                } else if resp.clicked() {
+                                    layer_click = Some((row.item.key.clone(), if p.x < x0 { Some(t0) } else { None }));
+                                }
+                            }
+                        }
+                        y += 20.0;
+                    }
+                }
+                if let Some(g) = grp_toggle {
+                    hdr_click = Some(2);
+                    if !self.grp_collapsed.remove(&g) {
+                        self.grp_collapsed.insert(g);
+                    }
+                }
+            }
+            match hdr_click {
+                Some(0) => self.sec_overview = !self.sec_overview,
+                Some(1) => self.sec_layers = !self.sec_layers,
+                _ => {}
+            }
+            self.layer_hover = layer_hover_now;
+            if let Some((k, seek)) = layer_click {
+                self.layer_sel = Some(k);
+                if let Some(t) = seek {
+                    self.seek(t);
+                }
             }
             // playhead
             let px = tx(self.t);
@@ -1817,26 +2089,26 @@ impl OpmApp {
                 if let Some(d) = self.drag.take() {
                     let delta = d.cur - d.orig;
                     if delta.abs() > 0.03 {
-                        let near = info.words.iter().min_by(|a, b| (a.s - d.cur).abs().total_cmp(&(b.s - d.cur).abs())).map(|w| format!(" (dekat kata \"{}\" {:.2} dtk)", w.w, w.s)).unwrap_or_default();
+                        let near = info.words.iter().min_by(|a, b| (a.s - d.cur).abs().total_cmp(&(b.s - d.cur).abs())).map(|w| format!(" (near word \"{}\" {:.2} s)", w.w, w.s)).unwrap_or_default();
                         let text = match d.kind {
                             DragKind::SceneStart(i) => {
                                 let sc = &info.scenes[i];
-                                format!("geser mulai adegan {} dari {:.2} ke {:.2} dtk ({:+.2}){near}; {}:{}", sc.func, d.orig, d.cur, delta, sc.file, sc.line)
+                                format!("move start of scene {} from {:.2} to {:.2} s ({:+.2}){near}; {}:{}", sc.func, d.orig, d.cur, delta, sc.file, sc.line)
                             }
                             DragKind::CamKey(ci, ki) => {
                                 let c = &self.probe.cameras[ci];
-                                format!("geser kunci kamera #{} adegan {} dari {:.2} ke {:.2} dtk ({:+.2}){near}; {}:{}", ki + 1, c.scene, d.orig, d.cur, delta, c.file, c.line)
+                                format!("move camera key #{} of scene {} from {:.2} to {:.2} s ({:+.2}){near}; {}:{}", ki + 1, c.scene, d.orig, d.cur, delta, c.file, c.line)
                             }
                             DragKind::Overlay(oi) => {
                                 let o = &self.probe.overlays[oi];
-                                format!("geser {} \"{}\" dari {:.2} ke {:.2} dtk ({:+.2}){near}; {}:{}", o.kind, o.text, d.orig, d.cur, delta, o.file, o.line)
+                                format!("move {} \"{}\" from {:.2} to {:.2} s ({:+.2}){near}; {}:{}", o.kind, o.text, d.orig, d.cur, delta, o.file, o.line)
                             }
                         };
                         self.proposals.push(Proposal { text });
-                        self.status = "usulan timing ditambahkan; kirim ke Claude untuk diterapkan di kode".into();
+                        self.status = "Timing proposal added; send it to Claude to apply in code".into();
                     }
                 }
-            } else if self.drag.is_none() && (resp.clicked() || (resp.dragged() && hovered_item.is_none())) {
+            } else if self.drag.is_none() && hdr_click.is_none() && (resp.clicked() || (resp.dragged() && hovered_item.is_none())) {
                 if let Some(p) = resp.interact_pointer_pos() {
                     if p.x >= x0 {
                         self.seek(xt(p.x));
@@ -1848,83 +2120,84 @@ impl OpmApp {
             }
             if let Some((_, _, tip)) = &hovered_item {
                 resp.on_hover_text(tip.clone());
+            } else if let Some(tip) = layer_tip {
+                resp.on_hover_text(tip);
             }
         });
-        ui.label(egui::RichText::new("Klik = lompat · seret tepi adegan / kunci kamera / stiker = usulan timing · klik ganda = kirim ke konteks").small().color(MUTED));
     }
 
     // ------------------------------------------------------------ jendela
     fn windows(&mut self, ctx: &egui::Context) {
         if self.show_settings {
             let mut open = true;
-            egui::Window::new("Pengaturan").open(&mut open).default_width(520.0).show(ctx, |ui| {
+            egui::Window::new("Settings").open(&mut open).default_width(520.0).show(ctx, |ui| {
                 egui::Grid::new("set").num_columns(2).spacing(Vec2::new(10.0, 6.0)).show(ui, |ui| {
                     let mut row = |ui: &mut egui::Ui, l: &str, v: &mut String, hint: &str| {
                         ui.label(l);
                         ui.add(egui::TextEdit::singleline(v).hint_text(hint).desired_width(340.0));
                         ui.end_row();
                     };
-                    row(ui, "Python", &mut self.st.python, "otomatis (python / py)");
-                    row(ui, "Claude Code", &mut self.st.claude, "otomatis (claude)");
-                    row(ui, "ffmpeg", &mut self.st.ffmpeg, "otomatis (bin/ atau PATH)");
-                    row(ui, "Jolteon", &mut self.st.jolteon, "otomatis (bin/jolteon)");
-                    row(ui, "BoneDry", &mut self.st.bonedry, "otomatis (bin/bonedry)");
-                    row(ui, "Sculta", &mut self.st.sculta, "otomatis (bin/sculta atau npx)");
-                    row(ui, "Model Claude", &mut self.st.claude_model, "bawaan Claude Code");
-                    ui.label("Mode izin Claude");
+                    row(ui, "Python", &mut self.st.python, "auto (python / py)");
+                    row(ui, "Claude Code", &mut self.st.claude, "auto (claude)");
+                    row(ui, "ffmpeg", &mut self.st.ffmpeg, "auto (bin/ or PATH)");
+                    row(ui, "Jolteon", &mut self.st.jolteon, "auto (bin/jolteon)");
+                    row(ui, "BoneDry", &mut self.st.bonedry, "auto (bin/bonedry)");
+                    row(ui, "Sculta", &mut self.st.sculta, "auto (bin/sculta or npx)");
+                    row(ui, "Claude model", &mut self.st.claude_model, "Claude Code default");
+                    ui.label("Claude permission mode");
                     egui::ComboBox::from_id_salt("perm").selected_text(&self.st.permission_mode).show_ui(ui, |ui| {
                         for m in ["acceptEdits", "auto", "manual"] {
                             ui.selectable_value(&mut self.st.permission_mode, m.to_string(), m);
                         }
                     });
                     ui.end_row();
-                    ui.label("Proses render");
+                    ui.label("Render workers");
                     ui.add(egui::Slider::new(&mut self.st.render_workers, 1..=16));
                     ui.end_row();
-                    ui.label("Skala UI");
+                    ui.label("UI scale");
                     if ui.add(egui::Slider::new(&mut self.st.ui_scale, 0.75..=2.0)).changed() {
                         ctx.set_zoom_factor(self.st.ui_scale);
                     }
                     ui.end_row();
                 });
-                ui.checkbox(&mut self.st.use_plugin_dir, "Muat skill oputmaze ke Claude (--plugin-dir)");
-                ui.checkbox(&mut self.st.trace_hover, "Lacak lapisan saat jeda (hover & daftar lapisan)");
+                ui.checkbox(&mut self.st.use_plugin_dir, "Load oputmaze skills into Claude (--plugin-dir)");
+                ui.checkbox(&mut self.st.trace_hover, "Trace layers while paused (hover & layer list)");
                 if let Some(ep) = &mut self.ep {
                     ui.separator();
-                    ui.label(egui::RichText::new("Episode ini (oputmaze.json)").strong());
+                    ui.label(egui::RichText::new("This episode (oputmaze.json)").strong());
                     let mut paths = ep.cfg.paths.join(";");
                     ui.horizontal(|ui| {
-                        ui.label("PYTHONPATH tambahan");
-                        if ui.add(egui::TextEdit::singleline(&mut paths).hint_text("mis. ../../brand").desired_width(300.0)).changed() {
+                        ui.label("Extra PYTHONPATH");
+                        if ui.add(egui::TextEdit::singleline(&mut paths).hint_text("e.g. ../../brand").desired_width(300.0)).changed() {
                             ep.cfg.paths = paths.split(';').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
                         }
                     });
                     ui.horizontal(|ui| {
-                        ui.label("Skrip");
+                        ui.label("Script");
                         ui.text_edit_singleline(&mut ep.cfg.script);
                     });
                     ui.horizontal(|ui| {
-                        ui.label("Kata narasi");
+                        ui.label("Narration words");
                         ui.text_edit_singleline(&mut ep.cfg.words);
                     });
                     ui.horizontal(|ui| {
                         ui.label("Audio");
                         ui.text_edit_singleline(&mut ep.cfg.audio);
                     });
-                    if ui.button("Simpan episode & muat ulang").clicked() {
+                    if ui.button("Save episode & reload").clicked() {
                         let _ = ep.save_config();
                         self.restart_worker();
                     }
                 }
                 ui.separator();
                 ui.horizontal(|ui| {
-                    if ui.button("Simpan").clicked() {
+                    if ui.button("Save").clicked() {
                         self.st.save();
                     }
-                    if ui.button("Pasang skill ke ~/.claude/skills").on_hover_text("Untuk Claude Code versi lama yang belum punya --plugin-dir").clicked() {
+                    if ui.button("Install skills to ~/.claude/skills").on_hover_text("For older Claude Code versions without --plugin-dir").clicked() {
                         self.status = match crate::doctor::install_skills() {
-                            Ok(n) => format!("{n} skill dipasang"),
-                            Err(e) => format!("gagal memasang skill: {e}"),
+                            Ok(n) => format!("{n} skills installed"),
+                            Err(e) => format!("Could not install skills: {e}"),
                         };
                     }
                 });
@@ -1936,7 +2209,7 @@ impl OpmApp {
         }
         if self.show_doctor {
             let mut open = true;
-            egui::Window::new("Cek alat").open(&mut open).default_width(560.0).show(ctx, |ui| {
+            egui::Window::new("Tool check").open(&mut open).default_width(560.0).show(ctx, |ui| {
                 for (name, ok, detail) in &self.doctor {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(egui::RichText::new(if *ok { "✔" } else { "✖" }).color(if *ok { Color32::from_rgb(110, 210, 130) } else { Color32::from_rgb(240, 110, 110) }));
@@ -1944,10 +2217,10 @@ impl OpmApp {
                         ui.label(egui::RichText::new(detail).small().color(MUTED));
                     });
                 }
-                if ui.button("Periksa lagi").clicked() {
+                if ui.button("Check again").clicked() {
                     self.run_doctor();
                 }
-                ui.label(egui::RichText::new("Windows: jalankan scripts\\setup-windows.ps1 untuk memasang Python, pycairo, ffmpeg, Node, dan Claude Code.").small().color(MUTED));
+                ui.label(egui::RichText::new("Windows: run scripts\\setup-windows.ps1 to install Python, pycairo, ffmpeg, Node and Claude Code.").small().color(MUTED));
             });
             self.show_doctor = open;
         }
@@ -1955,16 +2228,16 @@ impl OpmApp {
             let mut open = true;
             egui::Window::new("Render video").open(&mut open).default_width(460.0).show(ctx, |ui| {
                 let info = self.info.clone().unwrap_or_default();
-                ui.label(format!("{}x{} @ {} fps, {:.1} dtk → {} frame", info.w, info.h, info.fps, info.end, (info.end * info.fps) as i64));
-                ui.label(format!("{} proses paralel (atur di Pengaturan)", self.st.render_workers));
+                ui.label(format!("{}x{} @ {} fps, {:.1} s → {} frames", info.w, info.h, info.fps, info.end, (info.end * info.fps) as i64));
+                ui.label(format!("{} parallel workers (change in Settings)", self.st.render_workers));
                 let running = self.render.as_ref().is_some_and(|j| matches!(j.stage, Stage::Frames | Stage::Mux));
                 if let Some(job) = &self.render {
                     let done = job.frames_done();
                     let (frac, txt) = match &job.stage {
                         Stage::Frames => (done as f32 / job.total.max(1) as f32, format!("frame {done}/{}", job.total)),
-                        Stage::Mux => (1.0, "menggabung video + narasi (ffmpeg)…".into()),
-                        Stage::Done(_) => (1.0, "selesai".into()),
-                        Stage::Failed(_) => (0.0, "gagal".into()),
+                        Stage::Mux => (1.0, "muxing video + narration (ffmpeg)…".into()),
+                        Stage::Done(_) => (1.0, "done".into()),
+                        Stage::Failed(_) => (0.0, "failed".into()),
                     };
                     ui.add(egui::ProgressBar::new(frac).text(txt));
                 }
@@ -1973,7 +2246,7 @@ impl OpmApp {
                 }
                 ui.horizontal(|ui| {
                     if !running {
-                        if ui.add_enabled(self.ep.is_some() && self.info.is_some(), egui::Button::new("Mulai render")).clicked() {
+                        if ui.add_enabled(self.ep.is_some() && self.info.is_some(), egui::Button::new("Start render")).clicked() {
                             if let Some(ep) = &self.ep {
                                 let name = format!("{}.mp4", ep.cfg.title.replace(' ', "_"));
                                 let out = ep.root.join("export").join(name);
@@ -1982,19 +2255,19 @@ impl OpmApp {
                                         self.render = Some(j);
                                         self.render_msg.clear();
                                     }
-                                    Err(e) => self.render_msg = format!("Gagal mulai: {e:#}"),
+                                    Err(e) => self.render_msg = format!("Could not start: {e:#}"),
                                 }
                             }
                         }
-                    } else if ui.button("Batalkan").clicked() {
+                    } else if ui.button("Cancel").clicked() {
                         if let Some(j) = &mut self.render {
                             j.kill();
-                            j.stage = Stage::Failed("dibatalkan".into());
+                            j.stage = Stage::Failed("cancelled".into());
                         }
-                        self.render_msg = "dibatalkan".into();
+                        self.render_msg = "cancelled".into();
                     }
                     if let Some(ep) = &self.ep {
-                        if ui.button("Buka folder export").clicked() {
+                        if ui.button("Open export folder").clicked() {
                             let d = ep.root.join("export");
                             let _ = std::fs::create_dir_all(&d);
                             open_path(&d);
@@ -2006,11 +2279,11 @@ impl OpmApp {
         }
         if self.show_3d {
             let mut open = true;
-            egui::Window::new("Layer 3D (Sculta · BoneDry · Jolteon)").open(&mut open).default_width(640.0).show(ctx, |ui| {
+            egui::Window::new("3D layers (Sculta · BoneDry · Jolteon)").open(&mut open).default_width(640.0).show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
                         ui.set_width(200.0);
-                        ui.label(egui::RichText::new("Model di 3d/").strong());
+                        ui.label(egui::RichText::new("Models in 3d/").strong());
                         for f in self.m3d_files.clone() {
                             if ui.selectable_label(self.m3d_sel.as_deref() == Some(&f), &f).clicked() {
                                 self.m3d_sel = Some(f);
@@ -2018,22 +2291,22 @@ impl OpmApp {
                             }
                         }
                         if self.m3d_files.is_empty() {
-                            ui.label(egui::RichText::new("kosong").color(MUTED));
+                            ui.label(egui::RichText::new("empty").color(MUTED));
                         }
-                        if ui.small_button("pindai ulang").clicked() {
+                        if ui.small_button("rescan").clicked() {
                             self.scan_3d();
                         }
                         ui.separator();
-                        if ui.button("Minta Claude buat model…").clicked() {
-                            self.input = "Buat model 3D baru di 3d/<nama>.sculta (atau .bd kalau perlu rig/animasi) untuk: ".into();
+                        if ui.button("Ask Claude to build a model…").clicked() {
+                            self.input = "Build a new 3D model in 3d/<name>.sculta (or .bd if it needs a rig/animation) for: ".into();
                         }
                     });
                     ui.separator();
                     ui.vertical(|ui| {
                         let mut changed = false;
-                        changed |= ui.add(egui::Slider::new(&mut self.m3d_az, -180.0..=180.0).text("azimut")).drag_stopped();
-                        changed |= ui.add(egui::Slider::new(&mut self.m3d_el, -30.0..=80.0).text("elevasi")).drag_stopped();
-                        changed |= ui.add(egui::Slider::new(&mut self.m3d_t, 0.0..=10.0).text("waktu animasi")).drag_stopped();
+                        changed |= ui.add(egui::Slider::new(&mut self.m3d_az, -180.0..=180.0).text("azimuth")).drag_stopped();
+                        changed |= ui.add(egui::Slider::new(&mut self.m3d_el, -30.0..=80.0).text("elevation")).drag_stopped();
+                        changed |= ui.add(egui::Slider::new(&mut self.m3d_t, 0.0..=10.0).text("animation time")).drag_stopped();
                         if changed && self.m3d_sel.is_some() && !self.m3d_busy {
                             self.render_3d_preview();
                         }
@@ -2044,14 +2317,14 @@ impl OpmApp {
                             p.image(tex.id(), r, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
                         }
                         if self.m3d_busy {
-                            p.text(r.center(), Align2::CENTER_CENTER, "merender…", FontId::proportional(14.0), Color32::WHITE);
+                            p.text(r.center(), Align2::CENTER_CENTER, "rendering…", FontId::proportional(14.0), Color32::WHITE);
                         }
                         if let Some(e) = &self.m3d_err {
                             ui.label(egui::RichText::new(e).small().color(Color32::from_rgb(240, 110, 110)));
                         }
                         ui.label(egui::RichText::new(&self.m3d_info).small().color(MUTED));
                         if let Some(sel) = self.m3d_sel.clone() {
-                            if ui.button("+ konteks Claude").clicked() {
+                            if ui.button("+ Claude context").clicked() {
                                 let preview = self.ep.as_ref().map(|_| format!(".oputmaze/preview3d/{}.png", sel.replace(['/', '\\', '.'], "_")));
                                 self.add_ctx(Ctx::Model3d { path: sel, az: self.m3d_az, el: self.m3d_el, t: self.m3d_t, preview });
                             }
@@ -2063,23 +2336,23 @@ impl OpmApp {
         }
         if self.show_ref {
             let mut open = true;
-            egui::Window::new("Video referensi").open(&mut open).default_width(620.0).show(ctx, |ui| {
-                ui.label("Beri video contoh. oputmaze mengurai potongan adegan, gerak kamera, palet warna, tata letak, dan ritme narasi menjadi resep. Claude meniru gaya itu dengan aset sendiri, tanpa menyalin karya orang lain.");
+            egui::Window::new("Reference video").open(&mut open).default_width(620.0).show(ctx, |ui| {
+                ui.label("Provide an example video. oputmaze breaks it into scene cuts, camera moves, color palette, layout and narration rhythm. Claude then imitates the style with original assets, never copying anyone else's work.");
                 ui.horizontal(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut self.ref_path).hint_text("path video .mp4").desired_width(380.0));
-                    if ui.button("Pilih…").clicked() {
+                    ui.add(egui::TextEdit::singleline(&mut self.ref_path).hint_text("path to a .mp4 video").desired_width(380.0));
+                    if ui.button("Browse…").clicked() {
                         if let Some(p) = rfd::FileDialog::new().add_filter("video", &["mp4", "mov", "mkv", "webm"]).pick_file() {
                             self.ref_path = p.to_string_lossy().to_string();
                         }
                     }
-                    if ui.add_enabled(!self.ref_busy, egui::Button::new("Analisis")).clicked() {
+                    if ui.add_enabled(!self.ref_busy, egui::Button::new("Analyze")).clicked() {
                         self.analyze_reference();
                     }
                 });
                 if self.ref_busy {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label("menganalisis…");
+                        ui.label("analyzing…");
                     });
                 }
                 if !self.ref_log.is_empty() {
@@ -2115,11 +2388,11 @@ impl OpmApp {
                         ui.label(egui::RichText::new(md).size(12.0));
                     });
                     ui.horizontal(|ui| {
-                        if ui.button("Tiru gaya ini dengan Claude").clicked() {
+                        if ui.button("Imitate this style with Claude").clicked() {
                             self.add_ctx(Ctx::Reference { dir: sel.clone() });
-                            self.input = "Tiru ritme, gerak kamera, komposisi, dan palet video referensi ini untuk episode kita (aset sendiri, jangan salin karya/karakter orang lain). Mulai dari adegan di playhead: ".into();
+                            self.input = "Imitate the rhythm, camera moves, composition and palette of this reference video for our episode (original assets only, do not copy other people's work or characters). Start from the scene at the playhead: ".into();
                         }
-                        if ui.button("Buka folder").clicked() {
+                        if ui.button("Open folder").clicked() {
                             open_path(&dir);
                         }
                     });
@@ -2129,7 +2402,7 @@ impl OpmApp {
         }
         if self.show_diff {
             let mut open = true;
-            egui::Window::new("Perubahan terakhir").open(&mut open).default_size([700.0, 500.0]).show(ctx, |ui| {
+            egui::Window::new("Last changes").open(&mut open).default_size([700.0, 500.0]).show(ctx, |ui| {
                 egui::ScrollArea::both().show(ui, |ui| {
                     for (name, d) in &self.last_diff {
                         ui.label(egui::RichText::new(name).strong());

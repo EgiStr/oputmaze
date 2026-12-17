@@ -27,7 +27,7 @@ oputmaze adalah editor video AI-first. Manusia menonton monitor dan timeline, me
 1. Baca hanya baris yang disebut (Read dengan offset di sekitar baris itu). Jangan membaca ulang seluruh skrip kecuali perlu.
 2. Ubah sesedikit mungkin di tempat yang ditunjuk. Pertahankan gaya kode yang ada.
 3. Periksa hasil dengan still (skill `qa-frame`) pada waktu playhead dan waktu layer.
-4. Jawab singkat, bahasa Indonesia: apa yang berubah (`file:baris`), dan detik berapa manusia sebaiknya melihat monitor.
+4. Jawab singkat, dalam bahasa yang dipakai manusia (bahasa Inggris bila tidak jelas): apa yang berubah (`file:baris`), dan detik berapa manusia sebaiknya melihat monitor.
 
 oputmaze membuat checkpoint sebelum giliranmu dan memuat ulang pratinjau sesudahnya, jadi tidak perlu git commit.
 

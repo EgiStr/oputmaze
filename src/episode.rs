@@ -77,11 +77,11 @@ impl Episode {
         let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
         let root = strip_unc(&root);
         if !root.is_dir() {
-            return Err(anyhow!("folder tidak ditemukan: {}", root.display()));
+            return Err(anyhow!("folder not found: {}", root.display()));
         }
         let cfg_path = root.join(CONFIG_NAME);
         let mut cfg: EpConfig = if cfg_path.is_file() {
-            serde_json::from_slice(&std::fs::read(&cfg_path)?).map_err(|e| anyhow!("{CONFIG_NAME} tidak valid: {e}"))?
+            serde_json::from_slice(&std::fs::read(&cfg_path)?).map_err(|e| anyhow!("{CONFIG_NAME} is invalid: {e}"))?
         } else {
             EpConfig::default()
         };
@@ -92,7 +92,7 @@ impl Episode {
                 .iter()
                 .find(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with("_2d.py")) && looks_like_scene_script(p))
                 .or_else(|| c.iter().find(|p| looks_like_scene_script(p)))
-                .ok_or_else(|| anyhow!("tidak ada skrip adegan (.py dengan draw_frame) di {}", root.display()))?;
+                .ok_or_else(|| anyhow!("no scene script (a .py with draw_frame) in {}", root.display()))?;
             cfg.script = rel(&root, pick);
         }
         if cfg.words.is_empty() || !root.join(&cfg.words).is_file() {

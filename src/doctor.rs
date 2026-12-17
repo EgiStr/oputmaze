@@ -1,10 +1,12 @@
-//! Cek ketergantungan dan perintah CLI tanpa GUI (`doctor`, `check`, `render`).
+//! Dependency checks and GUI-less CLI commands (`doctor`, `check`, `render`).
 use anyhow::{Result, anyhow};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::settings::Settings;
+
+pub const PENDING: &str = "Checking…";
 
 fn run_ver(exe: &Path, args: &[&str]) -> Result<String> {
     let mut c = Command::new(exe);
@@ -13,7 +15,7 @@ fn run_ver(exe: &Path, args: &[&str]) -> Result<String> {
     let o = c.output()?;
     let s = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
     if !o.status.success() {
-        return Err(anyhow!("{}", s.lines().last().unwrap_or("gagal")));
+        return Err(anyhow!("{}", s.lines().last().unwrap_or("failed")));
     }
     Ok(s.lines().next().unwrap_or("").trim().to_string())
 }
@@ -23,42 +25,42 @@ pub fn check(st: &Settings) -> Vec<(String, bool, String)> {
     let py = st.python_cmd();
     match run_ver(Path::new(&py), &["-c", "import sys,cairo,PIL;print(sys.version.split()[0],'pycairo',cairo.version,'Pillow',PIL.__version__)"]) {
         Ok(v) => out.push(("Python + pycairo + Pillow".into(), true, format!("{py}: {v}"))),
-        Err(e) => out.push(("Python + pycairo + Pillow".into(), false, format!("{py}: {e}. Pasang Python 3, lalu: pip install pycairo pillow"))),
+        Err(e) => out.push(("Python + pycairo + Pillow".into(), false, format!("{py}: {e}. Install Python 3, then run: pip install pycairo pillow"))),
     }
     match crate::claude::version(st) {
         Ok(v) if !v.is_empty() => out.push(("Claude Code".into(), true, v)),
-        _ => out.push(("Claude Code".into(), false, "perintah `claude` tidak ditemukan. Pasang Claude Code, lalu jalankan `claude` sekali untuk masuk.".into())),
+        _ => out.push(("Claude Code".into(), false, "the `claude` command was not found. Install Claude Code, then run `claude` once to sign in.".into())),
     }
     match st.ffmpeg_cmd() {
         Some(p) => match run_ver(&p, &["-version"]) {
             Ok(v) => out.push(("ffmpeg".into(), true, v)),
             Err(e) => out.push(("ffmpeg".into(), false, e.to_string())),
         },
-        None => out.push(("ffmpeg".into(), false, "tidak ditemukan (dibutuhkan untuk render video dan analisis referensi)".into())),
+        None => out.push(("ffmpeg".into(), false, "not found (needed to render video and analyze reference videos)".into())),
     }
     for (name, ov) in [("jolteon", &st.jolteon), ("bonedry", &st.bonedry)] {
         match crate::paths::find_tool(name, ov) {
             Some(p) => out.push((name.into(), true, p.display().to_string())),
-            None => out.push((name.into(), false, "tidak ditemukan di bin/ atau PATH (layer 3D)".into())),
+            None => out.push((name.into(), false, "not found in bin/ or PATH (3D layers)".into())),
         }
     }
     match crate::paths::find_tool("sculta", &st.sculta) {
         Some(p) => out.push(("sculta".into(), true, p.display().to_string())),
         None => match which::which("npx") {
-            Ok(p) => out.push(("sculta".into(), true, format!("lewat npx sculta-3d ({})", p.display()))),
-            Err(_) => out.push(("sculta".into(), false, "tidak ada bin/sculta dan tidak ada Node.js (npx)".into())),
+            Ok(p) => out.push(("sculta".into(), true, format!("via npx sculta-3d ({})", p.display()))),
+            Err(_) => out.push(("sculta".into(), false, "no bin/sculta and no Node.js (npx)".into())),
         },
     }
     let w = crate::paths::worker_script();
-    out.push(("worker oputmaze".into(), w.is_file(), w.display().to_string()));
+    out.push(("oputmaze worker".into(), w.is_file(), w.display().to_string()));
     let pd = crate::claude::plugin_dir();
-    out.push(("skill oputmaze".into(), pd.join("skills").is_dir(), pd.display().to_string()));
+    out.push(("oputmaze skills".into(), pd.join("skills").is_dir(), pd.display().to_string()));
     out
 }
 
 pub fn install_skills() -> Result<usize> {
     let src = crate::claude::plugin_dir().join("skills");
-    let home = directories::UserDirs::new().ok_or_else(|| anyhow!("folder home tidak ditemukan"))?.home_dir().to_path_buf();
+    let home = directories::UserDirs::new().ok_or_else(|| anyhow!("home folder not found"))?.home_dir().to_path_buf();
     let dst = home.join(".claude").join("skills");
     let mut n = 0;
     for e in std::fs::read_dir(&src)?.flatten() {
