@@ -33,6 +33,14 @@ const SUGGESTIONS: [Suggestion; 4] = [
     Suggestion { title: "Explain this scene", desc: "A plain-language walkthrough of how it is built.", prompt: "Explain in plain language how the scene at the playhead is built, and which file and lines control what I see." },
 ];
 
+fn layer_color(name: &str) -> Color32 {
+    let mut h: u32 = 2166136261;
+    for b in name.bytes() {
+        h = (h ^ b as u32).wrapping_mul(16777619);
+    }
+    egui::ecolor::Hsva::new((h % 360) as f32 / 360.0, 0.5, 0.78, 1.0).into()
+}
+
 #[derive(Clone, Debug)]
 enum Req {
     Load,
@@ -41,6 +49,7 @@ enum Req {
     Probe,
     Comps,
     Solo(String),
+    Layers { i: usize, epoch: u32 },
 }
 
 
@@ -98,6 +107,15 @@ pub struct OpmApp {
     frame_stacks: HashMap<String, Value>,
     last_still_ms: u64,
     dirty_still: bool,
+    layer_rows: Vec<LayerRow>,
+    layer_idx: HashMap<String, usize>,
+    layer_times: Vec<f32>,
+    layer_next: usize,
+    layer_gen: u32,
+    layers_inflight: bool,
+    layer_sel: Option<String>,
+    layer_hover: Option<String>,
+    layers_all: bool,
 
     hover_op: Option<usize>,
     pick_hits: Vec<Hit>,
@@ -249,6 +267,15 @@ impl OpmApp {
             frame_stacks: HashMap::new(),
             last_still_ms: 0,
             dirty_still: true,
+            layer_rows: vec![],
+            layer_idx: HashMap::new(),
+            layer_times: vec![],
+            layer_next: 0,
+            layer_gen: 0,
+            layers_inflight: false,
+            layer_sel: None,
+            layer_hover: None,
+            layers_all: false,
             hover_op: None,
             pick_hits: vec![],
             pick_at: None,
@@ -385,6 +412,10 @@ impl OpmApp {
             "args": ep.cfg.still_args,
             "paths": ep.python_paths(),
         });
+        self.layer_gen += 1;
+        self.layer_times.clear();
+        self.layer_next = 0;
+        self.layers_inflight = false;
         self.send(msg, Req::Load);
         self.status = "Loading episode…".into();
     }
@@ -437,6 +468,12 @@ impl OpmApp {
                 WMsg::Reply { id, ok, res, err, ms, img } => {
                     let Some(req) = self.pending.remove(&id) else { continue };
                     if !ok {
+                        if matches!(req, Req::Layers { .. }) {
+                            self.layers_inflight = false;
+                            self.layer_times.clear();
+                            self.layer_next = 0;
+                            continue;
+                        }
                         match req {
                             Req::Still { .. } => self.still_inflight = false,
                             Req::Solo(n) => {
@@ -463,6 +500,12 @@ impl OpmApp {
                         if self.t > info.end {
                             self.t = 0.0;
                         }
+                        let step = (info.end / 80.0).max(0.2);
+                        self.layer_times = (0..).map(|k| k as f32 * step).take_while(|t| *t < info.end).collect();
+                        self.layer_rows.clear();
+                        self.layer_idx.clear();
+                        self.layer_sel = None;
+                        self.layer_next = 0;
                         self.info = Some(info);
                         self.worker_error = None;
                     }
@@ -506,6 +549,25 @@ impl OpmApp {
                     self.status = "No layer at that point".into();
                 }
                 self.pick_hits = hits;
+            }
+            Req::Layers { i, epoch } => {
+                if epoch != self.layer_gen {
+                    return;
+                }
+                self.layers_inflight = false;
+                self.layer_next = i + 1;
+                let items: Vec<LayerItem> = serde_json::from_value(res["items"].clone()).unwrap_or_default();
+                for it in items {
+                    let ix = match self.layer_idx.get(&it.key) {
+                        Some(ix) => *ix,
+                        None => {
+                            self.layer_rows.push(LayerRow { item: it.clone(), samples: vec![] });
+                            self.layer_idx.insert(it.key.clone(), self.layer_rows.len() - 1);
+                            self.layer_rows.len() - 1
+                        }
+                    };
+                    self.layer_rows[ix].samples.push((i, it.bbox));
+                }
             }
             Req::Probe => {
                 self.probe = serde_json::from_value(res).unwrap_or_default();
@@ -1027,8 +1089,13 @@ impl eframe::App for OpmApp {
         if self.dirty_still {
             self.request_still();
         }
+        if !self.dirty_still && !self.still_inflight && !self.layers_inflight && !self.playing && self.worker.is_some() && self.layer_next < self.layer_times.len() {
+            let (i, t, epoch) = (self.layer_next, self.layer_times[self.layer_next], self.layer_gen);
+            self.send(json!({"cmd": "layers", "t": t}), Req::Layers { i, epoch });
+            self.layers_inflight = true;
+        }
         self.pump_solo();
-        if self.playing || self.busy || !self.pending.is_empty() || self.render.is_some() || self.m3d_busy || self.ref_busy || self.doctor.first().is_some_and(|d| d.0 == crate::doctor::PENDING) {
+        if self.playing || self.busy || !self.pending.is_empty() || self.render.is_some() || self.m3d_busy || self.ref_busy || self.layers_inflight || self.doctor.first().is_some_and(|d| d.0 == crate::doctor::PENDING) {
             ctx.request_repaint_after(std::time::Duration::from_millis(30));
         } else {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
@@ -1069,7 +1136,7 @@ impl eframe::App for OpmApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.top_bar(ui);
-        egui::Panel::bottom("timeline").resizable(true).default_size(250.0).min_size(150.0).show(ui, |ui| self.timeline(ui));
+        egui::Panel::bottom("timeline").resizable(true).default_size(300.0).min_size(150.0).max_size(520.0).show(ui, |ui| self.timeline(ui));
         egui::Panel::left("left").resizable(true).default_size(270.0).min_size(200.0).show(ui, |ui| self.left_panel(ui));
         egui::Panel::right("right").resizable(true).default_size(400.0).min_size(300.0).show(ui, |ui| self.right_panel(ui));
         egui::CentralPanel::default().frame(egui::Frame::NONE.fill(BG0)).show(ui, |ui| self.monitor(ui));
@@ -1220,6 +1287,20 @@ impl OpmApp {
                     let r = to_screen(*bbox);
                     painter.rect_stroke(r, 3.0, Stroke::new(2.0, ACCENT), StrokeKind::Outside);
                     painter.text(r.left_top() + Vec2::new(0.0, -2.0), Align2::LEFT_BOTTOM, label, FontId::proportional(12.0), ACCENT);
+                }
+            }
+        }
+
+        // layer yang dipilih / disorot di timeline
+        {
+            let step = self.layer_times.get(1).copied().unwrap_or(0.2);
+            for (key, col) in [(self.layer_sel.as_ref(), ACCENT2), (self.layer_hover.as_ref(), ACCENT)] {
+                let Some(row) = key.and_then(|k| self.layer_idx.get(k)).and_then(|i| self.layer_rows.get(*i)) else { continue };
+                let hit = row.samples.iter().find(|(i, _)| self.layer_times.get(*i).is_some_and(|t| *t <= self.shown_t + 1e-3 && self.shown_t < *t + step));
+                if let Some((_, bb)) = hit {
+                    let r = to_screen(*bb);
+                    painter.rect_stroke(r, 3.0, Stroke::new(2.0, col), StrokeKind::Outside);
+                    painter.text(r.left_top() + Vec2::new(0.0, -2.0), Align2::LEFT_BOTTOM, &row.item.name, FontId::proportional(12.0), col);
                 }
             }
         }
@@ -1662,6 +1743,8 @@ impl OpmApp {
             if ui.small_button("+ range ±1 s").on_hover_text("Add the time range around the playhead to the context").clicked() {
                 self.add_ctx(Ctx::Range { t0: (self.t - 1.0).max(0.0), t1: (self.t + 1.0).min(end) });
             }
+            ui.label(egui::RichText::new("Help").small().color(MUTED)).on_hover_text("Click = jump · drag a scene edge / camera key / overlay = timing proposal · double-click = add to context\nLayer rows: click = select (highlighted in the preview) · double-click or + = add to Claude's context\nBright bar = moving (box changes), dim bar = holding, diamonds = motion start/end");
+            ui.checkbox(&mut self.layers_all, "All scenes").on_hover_text("Show the layers of every scene, not only the scene at the playhead");
             if self.audio.as_ref().is_some_and(|a| !a.available()) {
                 ui.label(egui::RichText::new("(no audio device)").small().color(MUTED));
             }
@@ -1671,12 +1754,28 @@ impl OpmApp {
                 }
             });
         });
-        let label_w = 84.0;
+        let label_w = 150.0;
         let tracks = ["Scenes", "Camera", "Overlays", "Narration", "Audio"];
         let track_h = 30.0;
         let ruler_h = 20.0;
-        let total_h = ruler_h + track_h * tracks.len() as f32 + 6.0;
-        egui::ScrollArea::horizontal().auto_shrink([false, true]).show(ui, |ui| {
+        let cur_scene = info.scene_at(self.t).and_then(|i| info.scenes.get(i)).map(|s| s.func.clone());
+        let mut groups: Vec<(String, Vec<usize>)> = vec![];
+        {
+            let mut names: Vec<Option<String>> = info.scenes.iter().map(|s| Some(s.func.clone())).collect();
+            names.push(None);
+            for nm in names {
+                if !self.layers_all && nm.is_some() && nm != cur_scene {
+                    continue;
+                }
+                let idx: Vec<usize> = self.layer_rows.iter().enumerate().filter(|(_, r)| r.item.scene == nm).map(|(i, _)| i).collect();
+                if !idx.is_empty() {
+                    groups.push((nm.unwrap_or_else(|| "Global (outside scenes)".into()), idx));
+                }
+            }
+        }
+        let layer_h = 24.0 + groups.iter().map(|(_, v)| 18.0 + 22.0 * v.len() as f32).sum::<f32>();
+        let total_h = ruler_h + track_h * tracks.len() as f32 + 6.0 + layer_h;
+        egui::ScrollArea::both().auto_shrink([false, false]).max_height(ui.available_height()).show(ui, |ui| {
             let view_w = (ui.available_width() - label_w).max(100.0);
             let px_per_s = view_w / end * self.zoom;
             let width = label_w + end * px_per_s + 20.0;
@@ -1711,6 +1810,9 @@ impl OpmApp {
             };
             let mut hovered_item: Option<(DragKind, f32, String)> = None;
             let mut add: Option<Ctx> = None;
+            let mut layer_tip: Option<String> = None;
+            let mut layer_hover_now: Option<String> = None;
+            let mut layer_click: Option<(String, Option<f32>)> = None;
 
             // adegan
             let y = track_y(0);
@@ -1820,6 +1922,79 @@ impl OpmApp {
             } else if !self.ep.as_ref().is_some_and(|e| e.audio().is_some()) {
                 painter.text(Pos2::new(x0 + 6.0, y + track_h / 2.0), Align2::LEFT_CENTER, "no narration audio", FontId::proportional(11.0), MUTED);
             }
+            // layer per komponen
+            {
+                let ly = track_y(tracks.len()) + 6.0;
+                painter.rect_filled(Rect::from_min_size(Pos2::new(r.left(), ly), Vec2::new(r.width().max(width), 20.0)), 0.0, BG1);
+                let head = if self.layer_next < self.layer_times.len() {
+                    format!("LAYERS · analysing {}/{}", self.layer_next, self.layer_times.len())
+                } else {
+                    format!("LAYERS · {} found", self.layer_rows.len())
+                };
+                painter.text(Pos2::new(r.left() + 8.0, ly + 10.0), Align2::LEFT_CENTER, head, FontId::proportional(11.0), MUTED);
+                let mut y = ly + 24.0;
+                for (gname, idxs) in &groups {
+                    painter.text(Pos2::new(r.left() + 8.0, y + 9.0), Align2::LEFT_CENTER, format!("▾ {gname} · {}", idxs.len()), FontId::proportional(11.0), Color32::from_gray(170));
+                    y += 18.0;
+                    for &ri in idxs {
+                        let row = &self.layer_rows[ri];
+                        let dup = self.layer_rows.iter().filter(|o| o.item.scene == row.item.scene && o.item.name == row.item.name).count() > 1;
+                        let shown_name = match row.item.key.rsplit(':').next() {
+                            Some(l) if dup && l.chars().all(|c| c.is_ascii_digit()) => format!("{} · L{l}", row.item.name),
+                            _ => row.item.name.clone(),
+                        };
+                        let segs = row.segments(&self.layer_times, end);
+                        let color = layer_color(&row.item.name);
+                        let row_rect = Rect::from_min_size(Pos2::new(r.left(), y), Vec2::new(r.width().max(width), 22.0));
+                        let selected = self.layer_sel.as_deref() == Some(row.item.key.as_str());
+                        let present = segs.iter().any(|s| s.t0 <= self.t && self.t < s.t1);
+                        if selected {
+                            painter.rect_filled(row_rect, 0.0, ACCENT.linear_multiply(0.12));
+                        }
+                        painter.circle_filled(Pos2::new(r.left() + 10.0, y + 11.0), 4.0, color);
+                        let gut = Rect::from_min_size(Pos2::new(r.left() + 18.0, y), Vec2::new(label_w - 40.0, 22.0));
+                        painter.with_clip_rect(gut).text(Pos2::new(gut.left(), y + 11.0), Align2::LEFT_CENTER, &shown_name, FontId::proportional(11.5), if present { Color32::WHITE } else { MUTED });
+                        painter.text(Pos2::new(r.left() + label_w - 14.0, y + 11.0), Align2::CENTER_CENTER, "+", FontId::proportional(15.0), if selected { ACCENT } else { MUTED });
+                        for sg in &segs {
+                            let a = tx(sg.t0);
+                            let rr = Rect::from_min_max(Pos2::new(a, y + 4.0), Pos2::new(tx(sg.t1).max(a + 3.0), y + 18.0));
+                            painter.rect_filled(rr, 3.0, if sg.moving { color } else { color.linear_multiply(0.4) });
+                            if sg.moving {
+                                for x in [rr.left(), rr.right()] {
+                                    let c = Pos2::new(x, y + 11.0);
+                                    painter.add(egui::Shape::convex_polygon(vec![c + Vec2::new(0.0, -4.0), c + Vec2::new(4.0, 0.0), c + Vec2::new(0.0, 4.0), c + Vec2::new(-4.0, 0.0)], Color32::WHITE, Stroke::NONE));
+                                }
+                            }
+                        }
+                        if let Some(p) = pointer {
+                            if row_rect.contains(p) {
+                                layer_hover_now = Some(row.item.key.clone());
+                                let (t0, t1) = row.span(&self.layer_times, end).unwrap_or((0.0, 0.0));
+                                let moves: Vec<String> = segs.iter().filter(|s| s.moving).map(|s| format!("{:.1}–{:.1}", s.t0, s.t1)).collect();
+                                layer_tip = Some(format!(
+                                    "{} · visible {:.1}–{:.1} s · {}{}\nClick = select · double-click or + = add to Claude's context",
+                                    shown_name, t0, t1,
+                                    if moves.is_empty() { "static".to_string() } else { format!("animated {} s", moves.join(", ")) },
+                                    row.item.frames.first().map(|f| format!(" · {}:{}", f.file, f.line)).unwrap_or_default()
+                                ));
+                                if resp.double_clicked() || (resp.clicked() && p.x > r.left() + label_w - 24.0 && p.x < x0) {
+                                    add = Some(row.to_ctx(&self.layer_times, end));
+                                } else if resp.clicked() {
+                                    layer_click = Some((row.item.key.clone(), if p.x < x0 { Some(t0) } else { None }));
+                                }
+                            }
+                        }
+                        y += 22.0;
+                    }
+                }
+            }
+            self.layer_hover = layer_hover_now;
+            if let Some((k, seek)) = layer_click {
+                self.layer_sel = Some(k);
+                if let Some(t) = seek {
+                    self.seek(t);
+                }
+            }
             // playhead
             let px = tx(self.t);
             painter.line_segment([Pos2::new(px, r.top()), Pos2::new(px, r.bottom())], Stroke::new(2.0, ACCENT));
@@ -1869,9 +2044,10 @@ impl OpmApp {
             }
             if let Some((_, _, tip)) = &hovered_item {
                 resp.on_hover_text(tip.clone());
+            } else if let Some(tip) = layer_tip {
+                resp.on_hover_text(tip);
             }
         });
-        ui.label(egui::RichText::new("Click = jump · drag a scene edge / camera key / overlay = timing proposal · double-click = add to context").small().color(MUTED));
     }
 
     // ------------------------------------------------------------ jendela

@@ -589,6 +589,34 @@ def cmd_still(m):
     return out
 
 
+def cmd_layers(m):
+    """Daftar layer (komponen / opm.layer) yang tampil pada satu waktu, untuk timeline per-layer."""
+    t = float(m["t"])
+    run_still(t, trace=True)
+    items = {}
+    descs = {}
+    for (kind, bb, six, hit, lay) in TR.ops:
+        if kind.endswith(":group"):
+            continue
+        d = descs.get(six)
+        if d is None:
+            d = descs[six] = describe_stack(six)
+        name = lay or label_for(d, kind)
+        cs = d["callsite"]
+        site = "%s:%s" % (cs["file"], cs["line"]) if cs else ""
+        key = "%s|%s|%s" % (d["scene"] or "", name, site)
+        it = items.get(key)
+        if it is None:
+            frs = [{k: f[k] for k in ("file", "line", "func", "def_line", "code")} for f in d["frames"][:4]]
+            items[key] = {"key": key, "name": name, "scene": d["scene"], "component": d["component"], "layer": lay,
+                          "kind": kind, "n": 1, "bbox": list(bb), "frames": frs}
+        else:
+            it["n"] += 1
+            b = it["bbox"]
+            it["bbox"] = [min(b[0], bb[0]), min(b[1], bb[1]), max(b[2], bb[2]), max(b[3], bb[3])]
+    return {"t": t, "items": list(items.values())}
+
+
 def cmd_pick(m):
     t = float(m["t"]); px = float(m["x"]); py = float(m["y"])
     g, img = run_still(t, pick=(px, py))
@@ -618,6 +646,8 @@ def handle(m):
         return cmd_load(m)
     if c == "still":
         return cmd_still(m)
+    if c == "layers":
+        return cmd_layers(m)
     if c == "pick":
         return cmd_pick(m)
     if c == "probe":

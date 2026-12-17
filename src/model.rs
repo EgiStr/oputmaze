@@ -125,6 +125,71 @@ impl Hit {
     }
 }
 
+/// Satu layer pada satu waktu cuplikan (hasil perintah `layers` worker).
+#[derive(Deserialize, Clone, Default, Debug)]
+#[serde(default)]
+pub struct LayerItem {
+    pub key: String,
+    pub name: String,
+    pub scene: Option<String>,
+    pub component: Option<String>,
+    pub layer: String,
+    pub kind: String,
+    pub n: usize,
+    pub bbox: [f32; 4],
+    pub frames: Vec<FrameRef>,
+}
+
+/// Satu baris timeline per-layer: kapan layer tampil dan bergerak.
+#[derive(Clone, Debug)]
+pub struct LayerRow {
+    pub item: LayerItem,
+    /// (indeks cuplikan, bbox) dalam urutan waktu.
+    pub samples: Vec<(usize, [f32; 4])>,
+}
+
+/// Segmen waktu layer: tampil terus-menerus; `moving` bila kotaknya berubah.
+#[derive(Clone, Copy, Debug)]
+pub struct LayerSeg {
+    pub t0: f32,
+    pub t1: f32,
+    pub moving: bool,
+}
+
+impl LayerRow {
+    /// Pecah menjadi segmen (cuplikan berurutan digabung); `times` = waktu tiap cuplikan.
+    pub fn segments(&self, times: &[f32], end: f32) -> Vec<LayerSeg> {
+        let mut out: Vec<LayerSeg> = vec![];
+        for (k, (i, bb)) in self.samples.iter().enumerate() {
+            let t0 = times[*i];
+            let t1 = times.get(i + 1).copied().unwrap_or(end).min(end).max(t0);
+            let consecutive = k > 0 && self.samples[k - 1].0 + 1 == *i;
+            let moving = consecutive && self.samples[k - 1].1.iter().zip(bb).any(|(a, b)| (a - b).abs() > 1.5);
+            match out.last_mut() {
+                Some(last) if consecutive && last.moving == moving => last.t1 = t1,
+                _ => out.push(LayerSeg { t0, t1, moving }),
+            }
+        }
+        out
+    }
+
+    pub fn to_ctx(&self, times: &[f32], end: f32) -> Ctx {
+        let (t0, t1) = self.span(times, end).unwrap_or((0.0, 0.0));
+        let mut bbox = self.samples.first().map(|s| s.1).unwrap_or_default();
+        for (_, b) in &self.samples {
+            bbox = [bbox[0].min(b[0]), bbox[1].min(b[1]), bbox[2].max(b[2]), bbox[3].max(b[3])];
+        }
+        let moves = self.segments(times, end).iter().filter(|s| s.moving).map(|s| [s.t0, s.t1]).collect();
+        Ctx::LayerSpan { name: self.item.name.clone(), scene: self.item.scene.clone(), t0, t1, moves, bbox, frames: self.item.frames.clone() }
+    }
+
+    pub fn span(&self, times: &[f32], end: f32) -> Option<(f32, f32)> {
+        let a = self.samples.first()?.0;
+        let b = self.samples.last()?.0;
+        Some((times[a], times.get(b + 1).copied().unwrap_or(end).min(end)))
+    }
+}
+
 /// Satu butir konteks yang ikut ke pesan Claude.
 #[derive(Clone, Debug)]
 pub enum Ctx {
@@ -135,6 +200,7 @@ pub enum Ctx {
     Overlay { kind: String, text: String, at: Option<f32>, file: String, line: u32 },
     Word { i: usize, w: String, s: f32, e: f32, si: Option<i64> },
     Component { name: String, file: String, line: u32, doc: String },
+    LayerSpan { name: String, scene: Option<String>, t0: f32, t1: f32, moves: Vec<[f32; 2]>, bbox: [f32; 4], frames: Vec<FrameRef> },
     Model3d { path: String, az: f32, el: f32, t: f32, preview: Option<String> },
     Reference { dir: String },
 }
@@ -153,6 +219,7 @@ impl Ctx {
             Ctx::Overlay { kind, text, .. } => format!("🏷 {kind}: {}", text.chars().take(18).collect::<String>()),
             Ctx::Word { w, s, .. } => format!("“{w}” {s:.2}"),
             Ctx::Component { name, .. } => format!("🔧 {name}()"),
+            Ctx::LayerSpan { name, t0, t1, .. } => format!("◈ {name} {t0:.1}–{t1:.1}s"),
             Ctx::Model3d { path, .. } => format!("📦 {path}"),
             Ctx::Reference { dir } => format!("🎞 reference {dir}"),
         }
@@ -196,6 +263,24 @@ impl Ctx {
             }
             Ctx::Component { name, file, line, doc } => {
                 format!("Komponen `{name}()` di {}{}", fr(file, *line), if doc.is_empty() { String::new() } else { format!(" — {doc}") })
+            }
+            Ctx::LayerSpan { name, scene, t0, t1, moves, bbox, frames } => {
+                let mut s = format!(
+                    "Layer `{name}`{} tampil {t0:.2}–{t1:.2} dtk; kotak x={:.0}..{:.0}, y={:.0}..{:.0} (frame {img_w}x{img_h})",
+                    scene.as_ref().map(|s| format!(" (adegan {s})")).unwrap_or_default(),
+                    bbox[0], bbox[2], bbox[1], bbox[3]
+                );
+                if moves.is_empty() {
+                    s += "; diam (tidak beranimasi)";
+                } else {
+                    let m: Vec<String> = moves.iter().map(|m| format!("{:.2}–{:.2}", m[0], m[1])).collect();
+                    s += &format!("; beranimasi (kotaknya berubah) pada {} dtk", m.join(", "));
+                }
+                for (i, f) in frames.iter().take(4).enumerate() {
+                    let role = if i == 0 { "digambar di" } else { "dipanggil dari" };
+                    s += &format!("\n   - {role} {} dalam {}(): `{}`", fr(&f.file, f.line), f.func, f.code);
+                }
+                s
             }
             Ctx::Model3d { path, az, el, t, preview } => format!(
                 "Model 3D `{path}` (az {az:.0}°, el {el:.0}°, t {t:.2}){}",
