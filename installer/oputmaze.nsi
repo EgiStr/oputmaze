@@ -22,6 +22,8 @@ InstallDirRegKey HKCU "Software\oputmaze" "InstallDir"
 SetCompressor /SOLID lzma
 
 !define MUI_ABORTWARNING
+!define MUI_ICON "..\assets\brand\oputmaze.ico"
+!define MUI_UNICON "..\assets\brand\oputmaze.ico"
 !insertmacro MUI_PAGE_LICENSE "${SRC}\LICENSE"
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES

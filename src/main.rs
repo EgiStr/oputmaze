@@ -65,6 +65,7 @@ fn native_options(renderer: eframe::Renderer) -> eframe::NativeOptions {
     eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("oputmaze")
+            .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../assets/brand/oputmaze-256.png")).expect("icon png"))
             .with_inner_size([1600.0, 960.0])
             .with_min_inner_size([1000.0, 640.0]),
         renderer,

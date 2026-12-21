@@ -1,87 +1,129 @@
-# oputmaze
+<p align="center">
+  <img src="assets/brand/oputmaze-lockup.png" alt="oputmaze" width="420">
+</p>
 
-Editor video **AI-first** untuk Claude Code. Claude yang mengedit, kamu yang melihat, memilih, dan mengarahkan.
+<p align="center">
+  <b>An AI-first video editor where videos are code.</b><br>
+  Point at what you want changed, say how, and your own Claude Code does the edit.
+</p>
 
-oputmaze adalah aplikasi desktop Rust. Video dibuat dari kode (skrip Python + pycairo untuk 2D, Sculta → BoneDry → Jolteon untuk 3D), dan semua perubahan dikerjakan oleh `claude` (Claude Code CLI milikmu sendiri) yang berjalan tanpa layar di belakang aplikasi. oputmaze tidak pernah menyentuh akun atau token Claude kamu: ia hanya menjalankan program `claude` yang sudah kamu pasang dan login.
+<p align="center">
+  <a href="https://github.com/EgiStr/oputmaze/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/EgiStr/oputmaze?color=ff8048"></a>
+  <a href="LICENSE"><img alt="License: GPL-3.0-or-later" src="https://img.shields.io/badge/license-GPL--3.0--or--later-ff8048"></a>
+  <img alt="Platform: Windows x64" src="https://img.shields.io/badge/platform-Windows%20x64-0d0e12">
+  <img alt="Built with Rust" src="https://img.shields.io/badge/built%20with-Rust-0d0e12">
+</p>
 
-> English summary: oputmaze is a Rust desktop "AI-first" video editor. Videos are code (Python/pycairo 2D scenes, Sculta → BoneDry → Jolteon 3D). You watch, click what you want changed, and type a direction; your own headless Claude Code does the edit, with checkpoints you can roll back. GPL-3.0.
+<p align="center">
+  <b>English</b> · <a href="README.id.md">Bahasa Indonesia</a>
+</p>
 
-## Yang bisa dilakukan
+<p align="center">
+  <img src="docs/media/app.gif" alt="oputmaze playing the demo episode: preview, per-layer timeline and Claude panel" width="100%">
+</p>
 
-- **Monitor**: pratinjau frame pada detik mana pun. Arahkan kursor untuk melihat objek; klik objek (mis. ilustrasi laut) dan fungsi yang menggambarnya, beserta file dan barisnya, otomatis masuk ke konteks Claude.
-- **Adegan, layer, komponen**: daftar adegan dan komponen 2D/3D dari skrip episode. Klik untuk melampirkan ke Claude atau melihatnya sendirian (solo).
-- **Timeline**: trek adegan, kamera, stiker/overlay, kata narasi, dan gelombang suara. Geser batas adegan, kunci kamera, atau stiker; hasil geseran menjadi *usulan* yang dikirim ke Claude, bukan edit langsung.
-- **Panel Claude**: tulis arahan seperti "ganti ilustrasi laut jadi kabel bawah laut", "geser zoom ke kata 'frekuensi'", "ubah konsep adegan 3". Claude mendapat blok konteks berisi pilihanmu, waktu, adegan, dan kata narasi. Teks Claude, alat yang dipakai, biaya, dan ringkasan diff tampil langsung.
-- **Checkpoint**: setiap giliran Claude disimpan; satu klik untuk kembali.
-- **3D**: jendela pratinjau model `.sculta`, `.bd`, atau `.glb` di detik tertentu, dan layer 3D di dalam adegan 2D lewat `opm.model3d(...)`.
-- **Referensi video**: berikan video contoh, oputmaze mengukur ritme potongan, gerak kamera, komposisi, warna, dan kenyaringan, lalu membandingkannya dengan video kita dan memberi skor serta saran. Yang ditiru adalah ritme dan gaya, **bukan** gambar, karakter, atau footage milik orang lain.
-- **Render**: ekspor MP4 1080x1920 30 fps dengan audio, paralel.
+## Why
 
-## Pasang di Windows
+Timeline editors make you push pixels by hand. Code-based video is precise and versionable, but you end up
+describing "the cloud on the left, around second four" to an AI in words.
 
-1. Unduh dari halaman Releases salah satu:
-   - `oputmaze-vX.Y.Z-windows-x64-setup.exe` (installer, tanpa hak admin), atau
-   - `oputmaze-vX.Y.Z-windows-x64.zip` (portabel, ekstrak di mana saja).
-   File belum ditandatangani, jadi Windows SmartScreen akan memberi peringatan. Pilih **More info → Run anyway**.
-2. Jalankan **Pasang kebutuhan** dari Start Menu (atau `scripts\setup-windows.ps1`). Skrip ini memasang lewat winget: Python 3.12 + pycairo + Pillow + numpy, ffmpeg, Git, Node.js, dan Claude Code.
-3. Buka terminal baru, ketik `claude`, lalu login sekali.
-4. Buka oputmaze → **🔧 Cek alat**. Semua harus hijau.
-5. Buka folder episode (contoh: `examples\demo-episode`).
+oputmaze closes that gap. It is a desktop app (Rust + egui) that renders your scene scripts, lets you click
+objects and layers, and hands Claude the exact function, file, line, time range and narration words you meant.
 
-Sculta, BoneDry, dan Jolteon sudah ikut di folder `bin\`.
+## Demo
 
-## Folder episode
+A 20-second vertical video made entirely from [`examples/demo-episode`](examples/demo-episode): 2D scenes in
+Python + pycairo, one 3D layer, narration synced by word. ([MP4 with audio](docs/media/demo.mp4))
+
+<p align="center">
+  <img src="docs/media/demo.gif" alt="Rendered demo video" width="270">
+</p>
+
+## Features
+
+- **Click to target.** Hover the preview to see objects; click one and the function that draws it goes into Claude's context.
+- **Per-layer timeline.** Every layer's visibility and motion, grouped by scene, next to camera, overlays, narration and waveform.
+- **Chat that edits code.** "Swap the sea illustration for an undersea cable." You see the reply, the tools used, the cost and a diff summary.
+- **Checkpoints.** Every Claude turn is saved. Roll back with one click.
+- **2D and 3D.** pycairo scenes, plus `.sculta`, `.bd` and `.glb` models as layers inside them.
+- **Reference matching.** Measure the cut rhythm, camera motion, color and loudness of a reference video and score yours against it.
+- **Parallel render** to 1080x1920, 30 fps MP4 with audio.
+- **Your account stays yours.** oputmaze only runs the `claude` CLI you installed and logged into. It never reads your credentials.
+
+## Quick start (Windows)
+
+1. Download `setup.exe` (no admin rights needed) or the portable `.zip` from [Releases](https://github.com/EgiStr/oputmaze/releases/latest).
+   The files are not code-signed yet, so SmartScreen warns you: **More info → Run anyway**.
+2. Run **Pasang kebutuhan** ("install requirements") from the Start Menu, or `scripts\setup-windows.ps1`.
+   It installs Python 3.12 (pycairo, Pillow, numpy), ffmpeg, Git, Node.js and Claude Code with winget.
+3. In a new terminal, run `claude` and log in once.
+4. Open oputmaze, click **Health check**, then open `examples\demo-episode`.
+
+Claude usage is billed to your own Claude Code subscription or API account.
+
+## How it works
+
+```mermaid
+flowchart LR
+  You -->|click + direction| App[oputmaze<br>Rust + egui]
+  App -->|context block| Claude[claude CLI<br>headless]
+  Claude -->|edits| Scripts[scene scripts<br>Python]
+  Scripts --> Worker[Python worker]
+  Worker -->|frames, layers| App
+  App -->|render| MP4
+```
+
+oputmaze runs `claude -p` with streaming JSON, `--permission-mode acceptEdits`, an explicit tool allow-list,
+and the skills in [`plugin/`](plugin). Claude can edit files in your episode folder without asking each time,
+so open only episodes you trust: scene scripts are Python and run on your machine.
+
+## Episode folder
 
 ```
 episode/
-  oputmaze.json        # dibuat otomatis kalau belum ada
-  pipeline/*.py        # skrip adegan (gaya Ngulik: sc_xxx(c,t,a), SCENES, Clock, Cam)
-  audio/narasi.wav     # narasi
-  audio/words.json     # waktu per kata
-  3d/*.sculta          # model 3D
+  oputmaze.json        # created automatically if missing
+  pipeline/*.py        # scenes: sc_xxx(c, t, a), SCENES, Clock, Cam
+  audio/narasi.wav     # narration
+  audio/words.json     # per-word timing
+  3d/*.sculta          # 3D models
 ```
 
-`oputmaze.json` berisi skrip utama, file kata, audio, dan argumen untuk mengambil satu frame (`--still t`) dan untuk merender (`--part k/n`). Lihat `examples/demo-episode`.
-
-## Baris perintah
+## Command line
 
 ```
-oputmaze [folder-episode]                         buka aplikasi
-oputmaze doctor                                   cek Python, pycairo, Claude Code, ffmpeg, alat 3D
-oputmaze check <episode> [--png out.png]          uji episode tanpa GUI, keluaran JSON
+oputmaze [episode]                                 open the app
+oputmaze doctor                                    check Python, pycairo, Claude Code, ffmpeg, 3D tools
+oputmaze check <episode> [--png out.png]           test an episode without the GUI (JSON output)
 oputmaze render <episode> [--out x.mp4] [--workers N]
-oputmaze render3d --in model.sculta --out x.png [--t detik --az --el ...]
-oputmaze ask <episode> "permintaan"               satu giliran Claude tanpa GUI
-python tools/ref_analyze.py analyze contoh.mp4 --out analisis/
-python tools/ref_analyze.py compare analisis/resep.json video_kita.mp4 --out banding/
+oputmaze render3d --in model.sculta --out x.png [--t seconds --az --el ...]
+oputmaze ask <episode> "request"                   one Claude turn without the GUI
 ```
 
-## Cara oputmaze memakai Claude Code
-
-oputmaze menjalankan:
+## Build from source
 
 ```
-claude -p --input-format stream-json --output-format stream-json --verbose \
-  --permission-mode acceptEdits --allowedTools <daftar> \
-  --plugin-dir <oputmaze>/plugin --add-dir <episode> --append-system-prompt <aturan oputmaze>
-```
-
-Folder `plugin/` adalah plugin Claude Code berisi skill: `oputmaze-konteks`, `adegan-2d`, `adegan-3d`, `timing-kamera`, `qa-frame`, `rakit-ekspor`, `referensi-video`, `ngulik-gaya`, serta skill alat `sculta`, `bonedry`, `jolteon`. Pemakaian dihitung dari langganan atau akun Claude Code milikmu.
-
-## Batasan v0.1
-
-- Hanya Windows x64 yang punya paket rilis; Linux bisa dibangun dari sumber (`cargo build --release`). macOS belum diuji.
-- Pratinjau 3D memakai renderer jalur cepat Jolteon; render path-traced lambat.
-- Analisis referensi bekerja di resolusi kecil (±192 px) agar cepat; kamera diperkirakan per shot, bukan per frame.
-- Pemutaran audio butuh perangkat suara.
-
-## Membangun dari sumber
-
-```
+git clone https://github.com/EgiStr/oputmaze.git
+cd oputmaze
 cargo build --release
 ```
-Linux butuh `libxkbcommon`, `libgtk-3`, `libasound2`. Taruh `jolteon`, `bonedry`, `sculta` di `bin/` atau di PATH.
 
-## Lisensi
+Windows needs the MSVC build tools. Linux needs `libxkbcommon`, `libgtk-3` and `libasound2`.
+For 3D, put [Jolteon](https://github.com/wrong-nebula/jolteon), [BoneDry](https://github.com/wrong-nebula/bonedry)
+and [Sculta](https://github.com/wrong-nebula/sculta) in `bin/` or on your `PATH`.
 
-GPL-3.0-or-later. Lihat `LICENSE` dan `THIRD_PARTY.md`.
+## Status and limits
+
+Early (v0.1). Known limits:
+
+- Release packages are Windows x64 only. Linux builds from source; macOS is untested.
+- The app UI is English, but the CLI help, the setup script, the bundled Claude skills and the demo episode are still in Indonesian.
+- 3D preview uses Jolteon's fast path; path-traced rendering is slow.
+- Audio playback needs an audio device.
+
+## Contributing
+
+Issues and pull requests are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## License
+
+[GPL-3.0-or-later](LICENSE). Bundled components keep their own licenses, listed in [THIRD_PARTY.md](THIRD_PARTY.md).
